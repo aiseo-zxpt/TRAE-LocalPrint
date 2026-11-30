@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">直连打印</string>
+
+    <string name="printer_connected">打印机已连接</string>
+    <string name="printer_disconnected">未检测到打印机</string>
+    <string name="printer_permission_needed">需要授权访问 USB 设备</string>
+    <string name="connect">连接</string>
+    <string name="reconnect">重新连接</string>
+
+    <string name="add_image">添加图片</string>
+    <string name="add_pdf">添加 PDF</string>
+    <string name="add_word">添加 Word</string>
+
+    <string name="empty_hint">还没有添加文件\n点击下方按钮选择要打印的内容</string>
+
+    <string name="print">打印</string>
+    <string name="cancel">取消</string>
+    <string name="delete">删除</string>
+    <string name="pages">页码</string>
+    <string name="options">选项</string>
+
+    <string name="copies">份数</string>
+    <string name="density">浓度</string>
+    <string name="saving_toner">省墨模式</string>
+    <string name="quality">打印质量</string>
+    <string name="paper">纸张</string>
+    <string name="orientation">方向</string>
+    <string name="auto_orientation">自动</string>
+    <string name="portrait">纵向</string>
+    <string name="landscape">横向</string>
+
+    <string name="quality_standard">标准 600×600</string>
+    <string name="quality_high">高精度 1200×600</string>
+</resources>
