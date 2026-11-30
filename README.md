@@ -43,6 +43,14 @@ Android 手机通过 USB OTG 直连 HP LaserJet P1106 打印机的离线打印�
 - `app/src/main/jniLibs` 内为预编译的 `libzjs.so`（arm64-v8a、armeabi-v7a），JNI 源码位于 `app/src/main/jni`。
 - 仓库不包含签名密钥（`*.jks`、`keystore.properties`）与本机路径 `local.properties`，构建 Release 前需自行配置签名。
 
+## 授权
+
+本项目采用 **GNU General Public License v3.0（GPL-3.0）** 授权，完整条款见 [LICENSE](LICENSE)。
+
+- 允许个人或商业使用、修改和分发
+- 但分发本软件或其衍生作品时，必须同样以 GPL-3.0 开源，并提供完整源码
+- 本软件不提供任何担保
+
 ## 目录结构
 
 ```
