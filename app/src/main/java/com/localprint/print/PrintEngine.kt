@@ -11,12 +11,15 @@ import com.localprint.core.Orientation
 import com.localprint.core.PaperSize
 import com.localprint.core.Quality
 import com.localprint.core.PrinterStatus
+import com.localprint.core.SheetLayout
 import com.localprint.core.UsbPrinter
 import com.localprint.core.Zjs
 import com.localprint.render.BitmapPageSource
 import com.localprint.render.ImageLoader
 import com.localprint.render.PageSource
 import com.localprint.render.PdfPageSource
+import com.localprint.render.SheetCellPage
+import com.localprint.render.SheetComposer
 import com.localprint.util.Diag
 import kotlin.math.max
 import kotlin.math.min
@@ -60,7 +63,11 @@ class PrintSettings(
     var quality: Quality = Quality.HIGH,
     var density: Int = 3,
     var econoMode: Boolean = false,
-    var copies: Int = 1
+    var copies: Int = 1,
+    /** N-up 拼版：每张纸合成几页（1/2/4/6/8/9），1 = 单张。 */
+    var layoutPages: Int = 1,
+    /** 版序：false = 先横后竖（行优先），true = 先竖后横（列优先）。与纸张方向、内容旋转独立。 */
+    var layoutColumnFirst: Boolean = false
 )
 
 /**
@@ -88,6 +95,20 @@ class PrintEngine(
     private var tile: Bitmap? = null
     private var band: IntArray? = null
     private var bandKey = ""
+    /** 每张纸合成的文档页数（N-up）；1 = 单张。 */
+    private val nUp = SheetLayout.normalize(settings.layoutPages)
+    /** 当前打开的数据源；拼版跨文件时随格子顺序切换。 */
+    private var source: PageSource? = null
+    private var sourceItem: PrintItem? = null
+
+    private fun ensureSource(item: PrintItem): PageSource {
+        if (sourceItem !== item || source == null) {
+            source?.close()
+            source = openSource(item)
+            sourceItem = item
+        }
+        return source ?: throw PrintException("页面数据源未就绪")
+    }
     /** 当前作业总页数 / 已完成页数，断连恢复等待时用于保持进度条不动。 */
     private var jobTotal = 0
     private var jobDone = 0
@@ -142,7 +163,8 @@ class PrintEngine(
                 for (idx in item.selectedPages()) work += PageRef(item, idx, copy)
             }
         }
-        jobTotal = work.size
+        // N-up 拼版后，作业页数 = 纸张数；断连恢复的页号、进度都以"张"为单位。
+        jobTotal = SheetLayout.sheetCount(work.size, nUp)
         if (jobTotal <= 0) throw PrintException("没有可打印的页面")
         jobDone = 0
         jobEnds = 0
@@ -184,12 +206,9 @@ class PrintEngine(
         beginJobBytes = Zjs.nativeBeginJob(settings.density, if (settings.econoMode) 1 else 0, 0)
         val endJob = Zjs.nativeEndJob()
 
-        var source: PageSource? = null
-        var sourceItem: PrintItem? = null
         // 断连重发会再次请求同一页，缓存上一页编码结果，避免重复渲染与编码。
         var cachedIndex = -1
         var cachedBytes: ByteArray? = null
-
         var finished = false
         try {
             sender.sendDocument(
@@ -200,35 +219,15 @@ class PrintEngine(
                 },
                 end = { endJob },
                 page = { i ->
-                    val ref = work[i]
-                    if (sourceItem !== ref.item) {
-                        source?.close()
-                        source = openSource(ref.item)
-                        sourceItem = ref.item
-                    }
                     if (cachedIndex != i || cachedBytes == null) {
-                        val src = source ?: throw PrintException("页面数据源未就绪")
-                        val label = labelOf(ref)
+                        val label = sheetLabel(work, i)
                         onProgress(jobDone, jobTotal, label)
-                        val frame = Frame.choose(
-                            settings.paper, settings.quality,
-                            ref.item.orientation ?: settings.orientation, src.aspect(ref.index)
-                        )
-                        ensureBuffers(frame)
-                        // 图片的去灰底/锐化在 ImageLoader 解码阶段完成，栅格阶段再传 0
-                        // 避免重复处理；文档（PDF/Word）没有解码阶段，按条目设置处理。
-                        val rasterSharpen = if (ref.item.kind == ItemKind.IMAGE) 0 else ref.item.sharpen
-                        Diag.log(
-                            "page",
-                            "$label 纸张 ${frame.rasterW}×${frame.rasterH} 纵向栅格" +
-                                (if (frame.contentRotateDeg != 0)
-                                    "（内容已旋转 ${frame.contentRotateDeg}° 进纵向栅格）" else "") +
-                                " 增强${ref.item.sharpen}"
-                        )
                         val tEncode = SystemClock.elapsedRealtime()
-                        val bytes = encodePage(
-                            src, ref.index, frame, ref.item.scaleFor(ref.index), rasterSharpen, label
-                        )
+                        val bytes = if (nUp == 1) {
+                            encodeSingle(work, i, label)
+                        } else {
+                            encodeComposed(work, i, label)
+                        }
                         cachedBytes = bytes
                         cachedIndex = i
                         Diag.log(
@@ -239,12 +238,11 @@ class PrintEngine(
                     }
                     cachedBytes ?: throw PrintException("页面编码结果丢失")
                 },
-                label = { i -> labelOf(work[i]) },
+                label = { i -> sheetLabel(work, i) },
                 cancelled = { cancelled() },
                 onPageDone = { i ->
-                    val ref = work[i]
                     jobDone++
-                    onProgress(jobDone, jobTotal, "${labelOf(ref)} · 数据已写入 USB")
+                    onProgress(jobDone, jobTotal, "${sheetLabel(work, i)} · 数据已写入 USB")
                     // 非阻塞排空回执：出纸速度由 Bulk OUT 的 NAK 背压自然限制，
                     // 这里再固定等半秒只会拖慢整批发送。
                     readStatus(0)
@@ -285,8 +283,111 @@ class PrintEngine(
         }
     }
 
-    /** 回传解析缓冲：跨读取边界拼接，避免 “@PJL USTATUS JOB / END” 被切断。 */
-    private val statusPending = StringBuilder()
+    /** 张标签：单张时沿用"文件名 第x页"，拼版时注明几页合成。 */
+    private fun sheetLabel(work: List<PageRef>, sheet: Int): String {
+        if (nUp == 1) return labelOf(work[sheet])
+        val first = sheet * nUp
+        val last = min(work.size, first + nUp)
+        return "拼版 第 ${sheet + 1}/$jobTotal 张 · ${last - first} 页合成"
+    }
+
+    /** 单张（N=1）：保持原有的内容方向自动旋转路径。 */
+    private fun encodeSingle(work: List<PageRef>, i: Int, label: String): ByteArray {
+        val ref = work[i]
+        val src = ensureSource(ref.item)
+        val frame = Frame.choose(
+            settings.paper, settings.quality,
+            ref.item.orientation ?: settings.orientation, src.aspect(ref.index)
+        )
+        ensureBuffers(frame)
+        // 图片的去灰底/锐化在 ImageLoader 解码阶段完成，栅格阶段再传 0 避免重复
+        val rasterSharpen = if (ref.item.kind == ItemKind.IMAGE) 0 else ref.item.sharpen
+        Diag.log(
+            "page",
+            "$label 纸张 ${frame.rasterW}×${frame.rasterH} 纵向栅格" +
+                (if (frame.contentRotateDeg != 0)
+                    "（内容已旋转 ${frame.contentRotateDeg}° 进纵向栅格）" else "") +
+                " 增强${ref.item.sharpen}"
+        )
+        return encodePage(src, ref.index, frame, ref.item.scaleFor(ref.index), rasterSharpen, label)
+    }
+
+    /**
+     * N-up 拼版：整份作业按页序跨文件合成；格内内容不再按长宽比自动旋转，
+     * 纸张方向只由全局"方向"设置决定（横向 = 整纸旋转 90°），与版序独立。
+     */
+    private fun encodeComposed(work: List<PageRef>, sheet: Int, label: String): ByteArray {
+        val landscape = settings.orientation == Orientation.LANDSCAPE
+        val frame = Frame.of(settings.paper, settings.quality, false)
+        ensureBuffers(frame)
+        val first = sheet * nUp
+        val last = min(work.size, first + nUp)
+        val cellPages = ArrayList<SheetCellPage>(last - first)
+        for (docIndex in first until last) {
+            val ref = work[docIndex]
+            val src = ensureSource(ref.item)
+            cellPages += SheetCellPage(
+                src, ref.index, ref.item.scaleFor(ref.index),
+                if (ref.item.kind == ItemKind.IMAGE) 0 else ref.item.sharpen
+            )
+        }
+        Diag.log(
+            "page",
+            "$label ${nUp}版" + (if (landscape) " 横向纸" else " 纵向纸") +
+                " 栅格 ${frame.rasterW}×${frame.rasterH}"
+        )
+        val composer = SheetComposer(frame, nUp, landscape, settings.layoutColumnFirst, TILE_H)
+        try {
+            return encodeSheet(composer, cellPages, frame, label)
+        } finally {
+            composer.close()
+        }
+    }
+
+    /** 拼版的分条带编码：与单张 encodePage 同构，只是内容来自 SheetComposer。 */
+    private fun encodeSheet(
+        composer: SheetComposer,
+        cellPages: List<SheetCellPage>,
+        frame: Frame,
+        label: String
+    ): ByteArray {
+        val t = tile ?: throw PrintException("渲染缓冲未初始化")
+        val b = band ?: throw PrintException("渲染缓冲未初始化")
+        val h = Zjs.nativePageCreate(frame.rasterW, frame.rasterH)
+        if (h == 0L) throw PrintException("内存不足，无法创建 ${frame.rasterW}×${frame.rasterH} 页面")
+        try {
+            var bandTop = 0
+            while (bandTop < frame.rasterH) {
+                if (cancelled()) throw InterruptedException()
+                onProgress(jobDone, jobTotal, "$label 渲染 $bandTop/${frame.rasterH}")
+                val rows = min(t.height, frame.rasterH - bandTop)
+                var x = 0
+                while (x < frame.rasterW) {
+                    val cols = min(t.width, frame.rasterW - x)
+                    t.eraseColor(Color.WHITE)
+                    composer.renderBand(cellPages, t, x, bandTop)
+                    t.getPixels(b, x, frame.rasterW, 0, 0, cols, rows)
+                    x += cols
+                }
+                Zjs.nativePageBlit(h, b, bandTop, rows, 0, 128)
+                bandTop += rows
+            }
+            Diag.log("render", "$label 拼版渲染完成，开始 JBIG 编码")
+            return Zjs.nativePageEncode(
+                h,
+                settings.quality.bpp,
+                settings.paper.code,
+                7,      // DMBIN_AUTO
+                1,      // DMMEDIA_STANDARD
+                1,      // copies are expanded by the engine, one page per pass
+                if (settings.econoMode) 1 else 0
+            )
+        } finally {
+            Zjs.nativePageFree(h)
+        }
+    }
+
+    /** 回传解析缓冲：跨读取边界拼接，避免 “@PJL USTATUS JOB / END” 被切断。 */    private val statusPending = StringBuilder()
     /** 打印机回报的“作业结束”次数。整份作业只会回报一次。 */
     private var jobEnds = 0
     /** 打印机回报的 USTATUS PAGE 次数（固件支持分页回报时才非零）。 */
@@ -419,7 +520,7 @@ class PrintEngine(
      */
     private fun resultLabel(): String = when {
         currentJobMaxPage > 0 && currentJobFirstPage + currentJobMaxPage >= jobTotal ->
-            "打印完成 · 打印机已确认全部 $jobTotal 页"
+            "打印完成 · 打印机已确认全部 $jobTotal " + (if (nUp > 1) "张" else "页")
         currentJobEnds > 0 -> "数据传输完成，可以拔 USB 线了 · 请核对出纸页数"
         else -> "数据传输完成，可以拔 USB 线了"
     }

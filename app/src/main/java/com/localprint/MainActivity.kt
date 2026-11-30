@@ -87,6 +87,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var spPaper: Spinner
     private lateinit var spOrientation: Spinner
     private lateinit var spQuality: Spinner
+    private lateinit var spLayout: Spinner
+    private lateinit var spLayoutOrder: Spinner
+    private lateinit var layoutOrderRow: View
     private lateinit var sbDensity: SeekBar
     private lateinit var tvDensity: TextView
     private lateinit var tvCopies: TextView
@@ -275,6 +278,9 @@ class MainActivity : AppCompatActivity() {
         spPaper = settingsView.findViewById(R.id.spPaper)
         spOrientation = settingsView.findViewById(R.id.spOrientation)
         spQuality = settingsView.findViewById(R.id.spQuality)
+        spLayout = settingsView.findViewById(R.id.spLayout)
+        spLayoutOrder = settingsView.findViewById(R.id.spLayoutOrder)
+        layoutOrderRow = settingsView.findViewById(R.id.layoutOrderRow)
         sbDensity = settingsView.findViewById(R.id.sbDensity)
         tvDensity = settingsView.findViewById(R.id.tvDensity)
         tvCopies = settingsView.findViewById(R.id.tvCopies)
@@ -319,15 +325,19 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun setupSettings() {        // 每次重新打开 APP 都恢复默认参数：纸张/方向/质量/浓度/省墨/份数。
-        // 只重置这 6 个打印参数键，不整文件 clear，避免误清以后新增的其它设置。
+    private fun setupSettings() {        // 每次重新打开 APP 都恢复默认参数：纸张/方向/质量/浓度/省墨/份数/布局。
+        // 只重置这些打印参数键，不整文件 clear，避免误清以后新增的其它设置。
         prefs.edit()
             .remove("paper").remove("orient").remove("quality")
             .remove("density").remove("econo").remove("copies")
+            .remove("layout").remove("layoutOrder")
             .apply()
         spPaper.adapter = adapter(PaperSize.values().map { it.label })
         spOrientation.adapter = adapter(Orientation.values().map { it.label })
         spQuality.adapter = adapter(Quality.values().map { it.label })
+        // N-up 拼版：单张 / 2 / 4 / 6 / 8 / 9 版，索引与 SheetLayout.SUPPORTED 对齐
+        spLayout.adapter = adapter(listOf("单张", "2 版/张", "4 版/张", "6 版/张", "8 版/张", "9 版/张"))
+        spLayoutOrder.adapter = adapter(listOf("先横后竖", "先竖后横"))
 
         spPaper.setSelection(prefs.getInt("paper", 0).coerceIn(0, PaperSize.values().size - 1))
         spOrientation.setSelection(prefs.getInt("orient", 0).coerceIn(0, 2))
@@ -365,6 +375,22 @@ class MainActivity : AppCompatActivity() {
         spPaper.onItemSelectedListener = onChange
         spOrientation.onItemSelectedListener = onChange
         spQuality.onItemSelectedListener = onChange
+        spLayout.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(
+                parent: android.widget.AdapterView<*>?,
+                view: View?,
+                position: Int,
+                id: Long
+            ) {
+                // 版序只在拼版时有意义
+                layoutOrderRow.visibility = if (position > 0) View.VISIBLE else View.GONE
+                previewPanel.refresh()
+                updateSummary()
+            }
+
+            override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
+        }
+        spLayoutOrder.onItemSelectedListener = onChange
         updateSummary()
     }
 
@@ -380,12 +406,20 @@ class MainActivity : AppCompatActivity() {
         updateSummary()
     }
 
+    /** 当前布局版数（1=单张）。 */
+    private fun layoutPages(): Int =
+        com.localprint.core.SheetLayout.SUPPORTED[
+            spLayout.selectedItemPosition.coerceIn(0, com.localprint.core.SheetLayout.SUPPORTED.size - 1)
+        ]
+
     /** 底部操作条上的两行设置摘要。 */
     private fun updateSummary() {
         val paper = PaperSize.values()[spPaper.selectedItemPosition.coerceIn(0, PaperSize.values().size - 1)]
         val orient = Orientation.values()[spOrientation.selectedItemPosition.coerceIn(0, 2)]
         val quality = Quality.values()[spQuality.selectedItemPosition.coerceIn(0, 1)]
-        tvSummaryPrimary.text = "${paper.name} · ${orient.label} · ${quality.label.substringBefore(" ")}"
+        val n = layoutPages()
+        tvSummaryPrimary.text = "${paper.name} · ${orient.label} · ${quality.label.substringBefore(" ")}" +
+            if (n > 1) " · ${n}版/张" else ""
         tvSummarySecondary.text = "浓度 ${sbDensity.progress + 1} · $copies 份" +
             if (cbEcono.isChecked) " · 省墨" else " · 点此设置"
     }
@@ -925,7 +959,6 @@ class MainActivity : AppCompatActivity() {
         val tvSharpen = view.findViewById<TextView>(R.id.tvSharpen)
         val tvRotate = view.findViewById<TextView>(R.id.tvRotate)
         val btnRotate = view.findViewById<View>(R.id.btnRotate)
-        val btnReset = view.findViewById<View>(R.id.btnReset)
         val sbOptZoom = view.findViewById<SeekBar>(R.id.sbOptZoom)
 
         var fit = item.fit
@@ -1024,26 +1057,36 @@ class MainActivity : AppCompatActivity() {
             tvRotate.text = "$rotate°"
             preview?.setRotate(rotate)
         }
-        btnReset.setOnClickListener {
-            rgFit.check(R.id.rbFit)
-            rgOrient.check(R.id.rbOrientAuto)
-            sbSharpen.progress = 0
-            sbOptZoom.progress = 70
-            rotate = 0
-            tvRotate.text = "0°"
-            if (multiPage) rbAll.isChecked = true
-            preview?.reset()
-        }
 
+        // "重置"在弹窗按钮栏最左侧（Material 中立按钮位），只重置当前这一个
+        // 图片/文件的全部选项：缩放方式、纸张方向、锐化、旋转、所有页缩放、页码范围。
+        // 不直接改 item：点了"取消"就什么都不会生效。
+        var resetRequested = false
         val dlg = AlertDialog.Builder(this)
             .setTitle(if (isImage) "图片打印选项" else "文档打印选项")
             .setView(view)
             .setPositiveButton("确定", null)
             .setNegativeButton("取消", null)
+            .setNeutralButton("重置", null)
             .create()
         dlg.setOnDismissListener { preview?.release() }
         // 自己接管"确定"：页码输错时提示并保持弹窗，不能静默当成"全部页"
         dlg.setOnShowListener {
+            dlg.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+                rgFit.check(R.id.rbFit)
+                rgOrient.check(R.id.rbOrientAuto)
+                sbSharpen.progress = 0
+                sbOptZoom.progress = 70
+                rotate = 0
+                tvRotate.text = "0°"
+                if (multiPage) {
+                    rbAll.isChecked = true
+                    etFrom.text.clear()
+                    etTo.text.clear()
+                }
+                resetRequested = true
+                preview?.reset()
+            }
             dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 var newSelection: IntArray? = null
                 if (multiPage && rbCustom.isChecked) {
@@ -1070,6 +1113,8 @@ class MainActivity : AppCompatActivity() {
                 item.sharpen = sharpen
                 item.orientation = orient
                 if (multiPage) item.selection = newSelection
+                // 重置过：该条目所有页的缩放一并清回 100%，不只是当前预览页
+                if (resetRequested) item.pageScales.clear()
                 preview?.let { item.pageScales[page0] = it.currentZoom }
                 // 选项已变：旧缩略图作废，首页按新设置重算，保证与预览/打印一致
                 item.thumb = null
@@ -1154,7 +1199,9 @@ class MainActivity : AppCompatActivity() {
             quality = Quality.values()[spQuality.selectedItemPosition.coerceIn(0, 1)],
             density = sbDensity.progress + 1,
             econoMode = cbEcono.isChecked,
-            copies = copies
+            copies = copies,
+            layoutPages = layoutPages(),
+            layoutColumnFirst = spLayoutOrder.selectedItemPosition == 1
         )
         prefs.edit()
             .putInt("paper", spPaper.selectedItemPosition)
@@ -1162,20 +1209,23 @@ class MainActivity : AppCompatActivity() {
             .putInt("quality", spQuality.selectedItemPosition)
             .putInt("density", settings.density)
             .putBoolean("econo", settings.econoMode)
+            .putInt("layout", spLayout.selectedItemPosition)
+            .putInt("layoutOrder", spLayoutOrder.selectedItemPosition)
             .apply()
         return settings
     }
 
     /**
-     * 按引擎的作业页序（份 → 文件 → 页）截取从 [resumeStart]（0 基全局索引）起的剩余页，
+     * 按引擎的作业页序（份 → 文件 → 页）截取从 [resumeStart]（0 基，单位=张）起的剩余页，
      * 重建一份“只含未确认页”的打印项列表。份数在此已展开，重打时用 copies = 1。
-     * 起点是保守下限（可能重复一页），但绝不跳页。
+     * 拼版时一张 = N 个文档页，先把张号换算成文档页起点；起点是保守下限（可能重复），绝不跳页。
      */
     private fun buildRemainingJob(
         job: List<PrintItem>,
         settings: PrintSettings,
         resumeStart: Int
     ): List<PrintItem> {
+        val docStart = com.localprint.core.SheetLayout.docStartForSheet(resumeStart, settings.layoutPages)
         val remaining = ArrayList<PrintItem>()
         var global = 0
         for (copy in 1..settings.copies) {
@@ -1183,7 +1233,7 @@ class MainActivity : AppCompatActivity() {
                 val pages = item.selectedPages()
                 val keep = ArrayList<Int>(pages.size)
                 pages.forEachIndexed { pos, page ->
-                    if (global + pos >= resumeStart) keep += page
+                    if (global + pos >= docStart) keep += page
                 }
                 global += pages.size
                 if (keep.isEmpty()) continue
@@ -1304,7 +1354,8 @@ class MainActivity : AppCompatActivity() {
                                 remaining,
                                 PrintSettings(
                                     settings.paper, settings.orientation, settings.quality,
-                                    settings.density, settings.econoMode, 1
+                                    settings.density, settings.econoMode, 1,
+                                    settings.layoutPages, settings.layoutColumnFirst
                                 ),
                                 clearListOnSuccess = false
                             )
@@ -1498,9 +1549,10 @@ class MainActivity : AppCompatActivity() {
                     "通过 USB OTG 线缆直接驱动 HP LaserJet Pro P1106，\n" +
                     "全程离线，无需 root，不依赖任何云服务。\n\n" +
                     "本版：\n" +
-                    "· 锐化/去灰底统一作用于打印、主预览与列表缩略图\n" +
-                    "· 修复增强在不可变位图上被静默跳过、打印仍出原图的问题\n" +
-                    "· 多页文档页码选择并入文档选项\n\n" +
+                    "· 新增 N-up 拼版：2/4/6/8/9 页合成一张纸，跨图片与文档按页序合成\n" +
+                    "· 拼版顺序可选先横后竖/先竖后横，与纸张方向、内容旋转互不影响\n" +
+                    "· 首页预览直接显示拼版整纸，按张翻页\n" +
+                    "· 旋转按钮移到预览图下方；重置覆盖当前条目全部选项\n\n" +
                     "上版修复：\n" +
                     "· 断连后等旧作业释放，只补打未确认的剩余页\n" +
                     "· 横向内容自动旋转进纵向纸张，预览与出纸一致\n" +

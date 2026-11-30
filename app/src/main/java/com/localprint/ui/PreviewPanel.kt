@@ -20,6 +20,7 @@ import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import com.localprint.R
 import com.localprint.core.Frame
+import com.localprint.core.SheetLayout
 import com.localprint.core.Zjs
 import com.localprint.print.ItemKind
 import com.localprint.print.PrintItem
@@ -28,6 +29,8 @@ import com.localprint.render.BitmapPageSource
 import com.localprint.render.ImageLoader
 import com.localprint.render.PageSource
 import com.localprint.render.PdfPageSource
+import com.localprint.render.SheetCellPage
+import com.localprint.render.SheetComposer
 import java.util.concurrent.Executors
 import kotlin.math.max
 import kotlin.math.min
@@ -74,6 +77,9 @@ class PreviewPanel(
     @Volatile
     private var sourceIsImage = false
     private var page = 0
+    /** N-up 拼版预览：显示整纸、按"张"翻页，与打印共用 SheetComposer。 */
+    private var sheetMode = false
+    private var sheetIndex = 0
     private var zoom = 1f
     private var panX = 0f
     private var panY = 0f
@@ -196,9 +202,14 @@ class PreviewPanel(
         }
         panel.visibility = View.VISIBLE
         tvTitle.text = target.displayName
+        sheetMode = SheetLayout.normalize(settingsProvider().layoutPages) > 1
+        if (sheetMode && changed) {
+            sheetIndex = sheetIndexOf(target)
+            zoom = 1f
+        }
         syncZoomUi()
         updateNav()
-        if (changed) {
+        if (changed && !sheetMode) {
             openSource()
         } else {
             render()
@@ -213,10 +224,20 @@ class PreviewPanel(
         }
     }
 
-    /** Re-renders after paper / orientation / quality changed. */
+    /** Re-renders after paper / orientation / quality / layout changed. */
     fun refresh() {
         if (released) return
-        if (item != null && panel.visibility == View.VISIBLE) render()
+        if (item == null || panel.visibility != View.VISIBLE) return
+        val sheet = SheetLayout.normalize(settingsProvider().layoutPages) > 1
+        if (!sheet && source == null) {
+            // 从拼版切回单张：数据源还没打开，走正常打开流程
+            sheetMode = false
+            openSource()
+            return
+        }
+        sheetMode = sheet
+        if (sheet) zoom = 1f
+        render()
     }
 
     /** Re-opens the renderer, e.g. after the image fit / rotate changed. */
@@ -293,30 +314,33 @@ class PreviewPanel(
 
     private fun openFor(target: PrintItem): PageSource {
         sourceIsImage = target.kind == ItemKind.IMAGE
-        return when (target.kind) {
-            ItemKind.PDF -> {
-                val pfd = host.contentResolver.openFileDescriptor(target.uri, "r")
-                    ?: throw IllegalStateException("pdf")
-                PdfPageSource(pfd, target.fit, target.rotate)
-            }
-            ItemKind.WORD -> {
-                val f = target.pdfFile ?: throw IllegalStateException("docx")
-                PdfPageSource(
-                    ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY),
-                    target.fit,
-                    target.rotate
-                )
-            }
-            // 预览只需要屏上尺寸；打印链路仍用全尺寸解码，避免这里一次分配几十 MB。
-            // 图片必须在解码后、缩放到预览尺寸之前就做去灰底+锐化，与打印链路
-            // （ImageLoader.load 先增强后缩放）顺序一致，否则预览与出纸不一致。
-            // 统一走 ImageLoader.enhanced：它保证位图可变，避免不可变位图导致增强被静默跳过。
-            ItemKind.IMAGE -> {
-                val decoded = ImageLoader.loadSmall(host, target.uri, 1700)
-                    ?: throw IllegalStateException("image")
-                val bmp = ImageLoader.enhanced(decoded, target.sharpen)
-                BitmapPageSource(bmp, target.fit, target.rotate)
-            }
+        return openFreshFor(target)
+    }
+
+    /** 打开任一条目的数据源；拼版预览时用于临时打开同一张上的其它文件，用完即关。 */
+    private fun openFreshFor(target: PrintItem): PageSource = when (target.kind) {
+        ItemKind.PDF -> {
+            val pfd = host.contentResolver.openFileDescriptor(target.uri, "r")
+                ?: throw IllegalStateException("pdf")
+            PdfPageSource(pfd, target.fit, target.rotate)
+        }
+        ItemKind.WORD -> {
+            val f = target.pdfFile ?: throw IllegalStateException("docx")
+            PdfPageSource(
+                ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY),
+                target.fit,
+                target.rotate
+            )
+        }
+        // 预览只需要屏上尺寸；打印链路仍用全尺寸解码，避免这里一次分配几十 MB。
+        // 图片必须在解码后、缩放到预览尺寸之前就做去灰底+锐化，与打印链路
+        // （ImageLoader.load 先增强后缩放）顺序一致，否则预览与出纸不一致。
+        // 统一走 ImageLoader.enhanced：它保证位图可变，避免不可变位图导致增强被静默跳过。
+        ItemKind.IMAGE -> {
+            val decoded = ImageLoader.loadSmall(host, target.uri, 1700)
+                ?: throw IllegalStateException("image")
+            val bmp = ImageLoader.enhanced(decoded, target.sharpen)
+            BitmapPageSource(bmp, target.fit, target.rotate)
         }
     }
 
@@ -331,10 +355,13 @@ class PreviewPanel(
     private fun commit() {
         ui.removeCallbacks(commitLater)
         val target = item ?: return
-        target.pageScales[page] = zoom
-        if (cbAll.isChecked) {
-            for (jobItem in jobProvider()) {
-                for (p in 0 until jobItem.pageCount) jobItem.pageScales[p] = zoom
+        // 拼版预览的缩放只是看整纸的手势，不写回单页缩放，避免污染打印参数
+        if (!sheetMode) {
+            target.pageScales[page] = zoom
+            if (cbAll.isChecked) {
+                for (jobItem in jobProvider()) {
+                    for (p in 0 until jobItem.pageCount) jobItem.pageScales[p] = zoom
+                }
             }
         }
         render()
@@ -344,6 +371,11 @@ class PreviewPanel(
         val target = item ?: return
         if (released) return
         val settings = settingsProvider()
+        sheetMode = SheetLayout.normalize(settings.layoutPages) > 1
+        if (sheetMode) {
+            renderSheet(target, settings)
+            return
+        }
         val gen = ++generation
         val index = page
         val k = zoom
@@ -388,6 +420,125 @@ class PreviewPanel(
                 }
             }
         }
+    }
+
+    /** 整份作业的文档页序列（预览不计份数），与打印引擎同一展开顺序：文件 → 页。 */
+    private fun jobPages(): List<Pair<PrintItem, Int>> {
+        val out = ArrayList<Pair<PrintItem, Int>>()
+        for (it in jobProvider()) for (p in it.selectedPages()) out += it to p
+        return out
+    }
+
+    /** 绑定条目当前页所在的张号（0 基）。 */
+    private fun sheetIndexOf(target: PrintItem): Int {
+        val n = SheetLayout.normalize(settingsProvider().layoutPages)
+        val pages = jobPages()
+        val first = target.selectedPages().firstOrNull() ?: 0
+        val pos = pages.indexOfFirst { it.first === target && it.second == first }
+            .let { if (it < 0) 0 else it }
+        return pos / n
+    }
+
+    /** N-up 整纸预览：与打印共用 SheetComposer，只有栅格分辨率不同。 */
+    private fun renderSheet(target: PrintItem, settings: PrintSettings) {
+        val gen = ++generation
+        val n = SheetLayout.normalize(settings.layoutPages)
+        val pages = jobPages()
+        val total = SheetLayout.sheetCount(pages.size, n)
+        if (total <= 0) return
+        val sheet = sheetIndex.coerceIn(0, total - 1)
+        sheetIndex = sheet
+        val k = zoom
+        val px = panX
+        val py = panY
+        if (bitmap == null) pb.visibility = View.VISIBLE
+        runCatching {
+            io.execute {
+                if (released) return@execute
+                val temps = ArrayList<PageSource>()
+                var composer: SheetComposer? = null
+                val bmp = try {
+                    val landscape = settings.orientation == com.localprint.core.Orientation.LANDSCAPE
+                    val real = Frame.of(settings.paper, settings.quality, false)
+                    val physW = real.rasterW.toFloat() / real.dpiX
+                    val physH = real.rasterH.toFloat() / real.dpiY
+                    val pw = PREVIEW_W
+                    val ph = max(64, (pw * physH / physW).roundToInt())
+                    frameW = pw
+                    frameH = ph
+                    val frame = Frame(pw, ph, real.dpiY, real.dpiY, 0)
+                    val cellPages = ArrayList<SheetCellPage>()
+                    val first = sheet * n
+                    val last = min(pages.size, first + n)
+                    for (docIndex in first until last) {
+                        val (cellItem, pageIndex) = pages[docIndex]
+                        val src = openFreshFor(cellItem)
+                        temps += src
+                        cellPages += SheetCellPage(
+                            src, pageIndex, cellItem.scaleFor(pageIndex),
+                            if (cellItem.kind == ItemKind.IMAGE) 0 else cellItem.sharpen
+                        )
+                    }
+                    val cmp = SheetComposer(frame, n, landscape, settings.layoutColumnFirst, ph)
+                    composer = cmp
+                    val base = Bitmap.createBitmap(pw, ph, Bitmap.Config.ARGB_8888)
+                    base.eraseColor(Color.WHITE)
+                    cmp.renderBand(cellPages, base, 0, 0)
+                    val out = applyZoomPan(base, k, px, py)
+                    val border = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                        style = Paint.Style.STROKE
+                        strokeWidth = 2f
+                        color = Color.parseColor("#C3CAD4")
+                    }
+                    Canvas(out).drawRect(1f, 1f, out.width - 1f, out.height - 1f, border)
+                    out
+                } catch (t: Throwable) {
+                    null
+                } finally {
+                    composer?.close()
+                    temps.forEach { runCatching { it.close() } }
+                }
+                ui.post {
+                    pb.visibility = View.GONE
+                    if (released || gen != generation) {
+                        bmp?.recycle()
+                        return@post
+                    }
+                    if (bmp == null) {
+                        toast("预览渲染失败")
+                        return@post
+                    }
+                    val old = bitmap
+                    bitmap = bmp
+                    iv.setImageBitmap(bmp)
+                    iv.scaleX = 1f
+                    iv.scaleY = 1f
+                    iv.translationX = 0f
+                    iv.translationY = 0f
+                    renderedZoom = k
+                    renderedPanX = px
+                    renderedPanY = py
+                    if (old != null && old !== bmp && !old.isRecycled) old.recycle()
+                    tvTitle.text = "${target.displayName} · ${n}版拼版"
+                }
+            }
+        }
+    }
+
+    /** 整纸预览的手势缩放/平移；无变换时直接复用原图。 */
+    private fun applyZoomPan(base: Bitmap, k: Float, px: Float, py: Float): Bitmap {
+        if (k == 1f && px == 0f && py == 0f) return base
+        val out = Bitmap.createBitmap(base.width, base.height, Bitmap.Config.ARGB_8888)
+        out.eraseColor(Color.WHITE)
+        val c = Canvas(out)
+        c.translate(-px, -py)
+        c.translate(base.width / 2f, base.height / 2f)
+        c.scale(k, k)
+        c.translate(-base.width / 2f, -base.height / 2f)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { isFilterBitmap = true }
+        c.drawBitmap(base, 0f, 0f, paint)
+        base.recycle()
+        return out
     }
 
     private fun buildPreview(
@@ -494,10 +645,19 @@ class PreviewPanel(
 
     private fun step(delta: Int) {
         val target = item ?: return
-        val next = page + delta
-        if (next < 0 || next >= target.pageCount) return
-        page = next
-        zoom = target.scaleFor(page)
+        if (sheetMode) {
+            val n = SheetLayout.normalize(settingsProvider().layoutPages)
+            val total = SheetLayout.sheetCount(jobPages().size, n)
+            val nextSheet = sheetIndex + delta
+            if (nextSheet < 0 || nextSheet >= total) return
+            sheetIndex = nextSheet
+            zoom = 1f
+        } else {
+            val next = page + delta
+            if (next < 0 || next >= target.pageCount) return
+            page = next
+            zoom = target.scaleFor(page)
+        }
         panX = 0f
         panY = 0f
         ui.removeCallbacks(commitLater)
@@ -515,6 +675,17 @@ class PreviewPanel(
 
     private fun updateNav() {
         val target = item ?: return
+        if (sheetMode) {
+            val n = SheetLayout.normalize(settingsProvider().layoutPages)
+            val total = SheetLayout.sheetCount(jobPages().size, n)
+            btnPrev.visibility = if (total > 1) View.VISIBLE else View.INVISIBLE
+            btnNext.visibility = if (total > 1) View.VISIBLE else View.INVISIBLE
+            tvPage.visibility = View.VISIBLE
+            tvPage.text = "第 ${sheetIndex + 1} / $total 张 · ${n}版"
+            btnPrev.isEnabled = sheetIndex > 0
+            btnNext.isEnabled = sheetIndex < total - 1
+            return
+        }
         val multi = target.pageCount > 1
         btnPrev.visibility = if (multi) View.VISIBLE else View.INVISIBLE
         btnNext.visibility = if (multi) View.VISIBLE else View.INVISIBLE
