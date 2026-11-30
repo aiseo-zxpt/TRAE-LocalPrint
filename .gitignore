@@ -5,6 +5,8 @@ app/build/
 app/src/main/obj/
 *.apk
 *.aab
+# 允许提交发布目录下的安装包
+!release/*.apk
 
 # Android Studio / IDE
 .idea/
