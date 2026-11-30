@@ -310,10 +310,11 @@ class PreviewPanel(
             // 预览只需要屏上尺寸；打印链路仍用全尺寸解码，避免这里一次分配几十 MB。
             // 图片必须在解码后、缩放到预览尺寸之前就做去灰底+锐化，与打印链路
             // （ImageLoader.load 先增强后缩放）顺序一致，否则预览与出纸不一致。
+            // 统一走 ImageLoader.enhanced：它保证位图可变，避免不可变位图导致增强被静默跳过。
             ItemKind.IMAGE -> {
-                val bmp = ImageLoader.loadSmall(host, target.uri, 1700)
+                val decoded = ImageLoader.loadSmall(host, target.uri, 1700)
                     ?: throw IllegalStateException("image")
-                if (target.sharpen > 0) ImageLoader.applyDocumentEnhance(bmp, target.sharpen)
+                val bmp = ImageLoader.enhanced(decoded, target.sharpen)
                 BitmapPageSource(bmp, target.fit, target.rotate)
             }
         }

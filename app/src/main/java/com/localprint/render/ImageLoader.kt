@@ -69,10 +69,29 @@ object ImageLoader {
             bmp = scaled
         }
 
-        if (sharpen > 0) {
-            applyDocumentEnhance(bmp, sharpen)
-        }
+        bmp = enhanced(bmp, sharpen)
         return bmp
+    }
+
+    /**
+     * 图片增强的唯一入口：打印、主预览、列表缩略图、选项弹窗全部走这里，
+     * 保证同一张图、同一个强度在任何窗口得到同一份像素。
+     *
+     * BitmapFactory 解码出的位图默认是"不可变"的，直接 setPixels 会抛
+     * IllegalStateException；而增强失败只记日志、按原图继续，就会表现为
+     * "弹窗里有锐化、打印和首页预览没锐化"。所以这里先确保拿到可变位图再增强。
+     */
+    fun enhanced(bmp: Bitmap, level: Int): Bitmap {
+        if (level <= 0) return bmp
+        if (bmp.isRecycled) return bmp
+        val target = if (bmp.isMutable) bmp else bmp.copy(Bitmap.Config.ARGB_8888, true)
+        if (target == null) {
+            Diag.log("render", "位图转为可变失败，按原图处理")
+            return bmp
+        }
+        if (target !== bmp && !bmp.isRecycled) bmp.recycle()
+        applyDocumentEnhance(target, level)
+        return target
     }
 
     /**
@@ -81,6 +100,8 @@ object ImageLoader {
      *
      * 只用于图片：打印链路在解码全尺寸位图后调用（先增强后缩放），预览也必须在
      * 解码后、缩放到预览尺寸之前调用，顺序一致才能让所见即出纸。
+     *
+     * 注意：本方法原地修改位图，调用方应优先使用 [enhanced]，它会先确保位图可变。
      */
     fun applyDocumentEnhance(bmp: Bitmap, level: Int) {
         if (level <= 0) return

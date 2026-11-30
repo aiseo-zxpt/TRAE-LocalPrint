@@ -1,5 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content">
+
+<LinearLayout
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:orientation="vertical"
@@ -224,4 +228,27 @@
             android:text="横向"
             android:textSize="13sp" />
     </RadioGroup>
+
+    <!-- 多页文档的页码范围也并入选项面板，不再藏在"⋯"菜单里 -->
+    <LinearLayout
+        android:id="@+id/pageRangeSection"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:visibility="gone">
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:text="打印页码"
+            android:textColor="@color/text_secondary"
+            android:textSize="13sp" />
+
+        <include
+            layout="@layout/dialog_page_range"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content" />
+    </LinearLayout>
 </LinearLayout>
+</ScrollView>

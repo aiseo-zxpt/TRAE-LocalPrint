@@ -294,6 +294,8 @@ class ImageOptionsPreview(
     /**
      * 按当前 [sharpenValue] 从原图复制一份并做去灰底+锐化；强度未变时复用缓存，
      * 避免滑杆拖动时每帧都重新分配整张解码图。仅图片使用。
+     * 解码位图可能不可变，必须先 copy 成可变副本（与 ImageLoader.enhanced 同理），
+     * 否则增强会被静默跳过。
      */
     private fun obtainEnhanced(): Bitmap? {
         val orig = bitmap ?: return null

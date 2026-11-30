@@ -81,6 +81,40 @@ class ImageLoaderEnhanceTest {
         for (i in pixels.indices) assertEquals("pixel $i", full[i], banded[i])
     }
 
+    @Test
+    fun sameInputEnhancedTwiceIsPixelIdentical() {
+        // 同一张图会在主预览、选项弹窗、打印链路分别解码并增强，
+        // 算法必须无内部残留状态：同输入同强度，结果逐像素一致。
+        val w = 192
+        val h = 160
+        val pixels = IntArray(w * h) { i ->
+            val x = i % w
+            val y = i / w
+            gray(90 + (x * y) % 80)
+        }
+        fillRect(pixels, w, 60, 40, 30, 60, 25)
+
+        val first = enhance(pixels, w, h)
+        val second = enhance(pixels, w, h)
+        for (i in pixels.indices) assertEquals("pixel $i", first[i], second[i])
+    }
+
+    @Test
+    fun everyLevelWhitensDarkPaper() {
+        // 任意强度都要把暗纸底拉白，避免某些档位看起来"没生效"
+        for (level in intArrayOf(1, 10, 30, 50, 70, 100)) {
+            val w = 96
+            val h = 96
+            val pixels = IntArray(w * h) { gray(80) }
+            fillRect(pixels, w, 30, 20, 12, 50, 20)
+
+            val out = enhance(pixels, w, h, level)
+
+            assertTrue("强度 $level 纸底应拉白", luminance(out[5 * w + 5]) >= 250)
+            assertTrue("强度 $level 字迹应压黑", luminance(out[40 * w + 35]) <= 60)
+        }
+    }
+
     private fun processReuseBuffer(pixels: IntArray, w: Int, h: Int, bandRows: Int) {
         val enhancer = DocumentEnhancer(w, h, 50)
         // 有界缓冲：大小恒为 w*bandRows，两遍都复用同一块，模拟 whitenBackground。
@@ -103,9 +137,9 @@ class ImageLoaderEnhanceTest {
         }
     }
 
-    private fun enhance(source: IntArray, w: Int, h: Int): IntArray {
+    private fun enhance(source: IntArray, w: Int, h: Int, level: Int = 50): IntArray {
         val out = source.copyOf()
-        val enhancer = DocumentEnhancer(w, h, 50)
+        val enhancer = DocumentEnhancer(w, h, level)
         var top = 0
         while (top < h) {
             val rows = min(37, h - top)

@@ -724,18 +724,30 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * 列表缩略图与主预览/打印同源：图片走同一个 ImageLoader.enhanced，
+     * 文档按 encodePage 的方式只补 native 锐化，避免"首页看的是原图、
+     * 弹窗和打印是增强后的图"这种各窗口不一致。
+     */
     private fun thumbOf(item: PrintItem): Bitmap? = try {
         when (item.kind) {
             ItemKind.IMAGE -> ImageLoader.loadSmall(this, item.uri, 320)
+                ?.let { ImageLoader.enhanced(it, item.sharpen) }
             ItemKind.PDF -> contentResolver.openFileDescriptor(item.uri, "r")
                 ?.let { pdfThumb(it) }
+                ?.let { sharpenThumb(it, item.sharpen) }
             ItemKind.WORD -> item.pdfFile?.let {
                 pdfThumb(android.os.ParcelFileDescriptor.open(
                     it, android.os.ParcelFileDescriptor.MODE_READ_ONLY))
-            }
+            }?.let { sharpenThumb(it, item.sharpen) }
         }
     } catch (t: Throwable) {
         null
+    }
+
+    private fun sharpenThumb(bmp: Bitmap, sharpen: Int): Bitmap {
+        if (sharpen > 0) ImageLoader.applySharpenOnly(bmp, sharpen)
+        return bmp
     }
 
     private fun pdfThumb(pfd: android.os.ParcelFileDescriptor): Bitmap? = try {
@@ -867,12 +879,10 @@ class MainActivity : AppCompatActivity() {
     private fun showItemMenu(anchor: View, item: PrintItem) {
         PopupMenu(this, anchor).apply {
             menu.add(0, 1, 0, if (item.kind == ItemKind.IMAGE) "图片选项" else "文档选项")
-            if (item.pageCount > 1) menu.add(0, 2, 1, "打印页码")
             menu.add(0, 3, 2, "移除")
             setOnMenuItemClickListener { m ->
                 when (m.itemId) {
                     1 -> showItemOptions(item)
-                    2 -> showPageRange(item)
                     3 -> confirmRemove(item)
                 }
                 true
@@ -897,79 +907,10 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun showPageRange(item: PrintItem) {
-        val view = LayoutInflater.from(this).inflate(R.layout.dialog_page_range, null, false)
-        val tvInfo = view.findViewById<TextView>(R.id.tvRangeInfo)
-        val rbAll = view.findViewById<android.widget.RadioButton>(R.id.rbAll)
-        val rbCustom = view.findViewById<android.widget.RadioButton>(R.id.rbCustom)
-        val etFrom = view.findViewById<EditText>(R.id.etFrom)
-        val etTo = view.findViewById<EditText>(R.id.etTo)
-
-        tvInfo.text = "共 ${item.pageCount} 页，默认打印全部"
-        val sel = item.selection
-        if (sel == null || sel.isEmpty()) {
-            rbAll.isChecked = true
-        } else {
-            rbCustom.isChecked = true
-            etFrom.setText(sel.minOrNull().toString())
-            etTo.setText(sel.maxOrNull().toString())
-        }
-        etFrom.isEnabled = rbCustom.isChecked
-        etTo.isEnabled = rbCustom.isChecked
-
-        view.findViewById<android.widget.RadioGroup>(R.id.rgMode)
-            .setOnCheckedChangeListener { _, _ ->
-                val custom = rbCustom.isChecked
-                etFrom.isEnabled = custom
-                etTo.isEnabled = custom
-            }
-
-        val dlg = AlertDialog.Builder(this)
-            .setTitle("打印页码")
-            .setView(view)
-            .setPositiveButton("确定", null)
-            .setNegativeButton("取消", null)
-            .create()
-        // 页码输错不能静默当成"全部页"（会把整份文档打出来浪费纸），
-        // 所以自己接管确定按钮：校验失败时提示并保持对话框打开。
-        dlg.setOnShowListener {
-            dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                if (rbAll.isChecked) {
-                    item.selection = null
-                    dlg.dismiss()
-                    renderItems()
-                    return@setOnClickListener
-                }
-                val fromText = etFrom.text.toString().trim()
-                val toText = etTo.text.toString().trim()
-                val from = fromText.toIntOrNull()
-                val to = toText.toIntOrNull()
-                if ((fromText.isNotEmpty() && from == null) ||
-                    (toText.isNotEmpty() && to == null)
-                ) {
-                    toast("页码必须是数字")
-                    return@setOnClickListener
-                }
-                if (from == null && to == null) {
-                    toast("请填写起始或结束页码")
-                    return@setOnClickListener
-                }
-                val a = (from ?: 1).coerceIn(1, item.pageCount)
-                val b = (to ?: item.pageCount).coerceIn(1, item.pageCount)
-                val lo = minOf(a, b)
-                val hi = maxOf(a, b)
-                item.selection = (lo..hi).toList().toIntArray()
-                dlg.dismiss()
-                renderItems()
-            }
-        }
-        dlg.show()
-    }
-
     /**
      * Options sheet for every item kind. Images reuse the decoded bitmap,
      * PDF/Word render page 1 through PdfPageSource with the same fit / rotate /
-     * sharpen controls.
+     * sharpen controls. 多页文档的页码范围也在这里设置（原"⋯"菜单入口已并入）。
      */
     private fun showItemOptions(item: PrintItem) {
         selectedItem = item
@@ -1011,6 +952,34 @@ class MainActivity : AppCompatActivity() {
         sbSharpen.progress = sharpen
         tvSharpen.text = sharpen.toString()
         tvRotate.text = "$rotate°"
+
+        // 页码范围：多页文档在选项面板内直接设置（与锐化等选项同组），单页不显示
+        val rbAll = view.findViewById<android.widget.RadioButton>(R.id.rbAll)
+        val rbCustom = view.findViewById<android.widget.RadioButton>(R.id.rbCustom)
+        val etFrom = view.findViewById<EditText>(R.id.etFrom)
+        val etTo = view.findViewById<EditText>(R.id.etTo)
+        val multiPage = item.pageCount > 1
+        view.findViewById<View>(R.id.pageRangeSection).visibility =
+            if (multiPage) View.VISIBLE else View.GONE
+        if (multiPage) {
+            view.findViewById<TextView>(R.id.tvRangeInfo).text =
+                "共 ${item.pageCount} 页，默认打印全部"
+            val sel = item.selection
+            if (sel == null || sel.isEmpty()) {
+                rbAll.isChecked = true
+            } else {
+                rbCustom.isChecked = true
+                etFrom.setText(sel.minOrNull().toString())
+                etTo.setText(sel.maxOrNull().toString())
+            }
+            etFrom.isEnabled = rbCustom.isChecked
+            etTo.isEnabled = rbCustom.isChecked
+            view.findViewById<android.widget.RadioGroup>(R.id.rgMode)
+                .setOnCheckedChangeListener { _, _ ->
+                    etFrom.isEnabled = rbCustom.isChecked
+                    etTo.isEnabled = rbCustom.isChecked
+                }
+        }
 
         sbOptZoom.progress = ((item.scaleFor(page0) * 100).roundToInt() - 30).coerceIn(0, 270)
         sbOptZoom.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
@@ -1062,24 +1031,53 @@ class MainActivity : AppCompatActivity() {
             sbOptZoom.progress = 70
             rotate = 0
             tvRotate.text = "0°"
+            if (multiPage) rbAll.isChecked = true
             preview?.reset()
         }
 
         val dlg = AlertDialog.Builder(this)
             .setTitle(if (isImage) "图片打印选项" else "文档打印选项")
             .setView(view)
-            .setPositiveButton("确定") { _, _ ->
+            .setPositiveButton("确定", null)
+            .setNegativeButton("取消", null)
+            .create()
+        dlg.setOnDismissListener { preview?.release() }
+        // 自己接管"确定"：页码输错时提示并保持弹窗，不能静默当成"全部页"
+        dlg.setOnShowListener {
+            dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                var newSelection: IntArray? = null
+                if (multiPage && rbCustom.isChecked) {
+                    val fromText = etFrom.text.toString().trim()
+                    val toText = etTo.text.toString().trim()
+                    val from = fromText.toIntOrNull()
+                    val to = toText.toIntOrNull()
+                    if ((fromText.isNotEmpty() && from == null) ||
+                        (toText.isNotEmpty() && to == null)
+                    ) {
+                        toast("页码必须是数字")
+                        return@setOnClickListener
+                    }
+                    if (from == null && to == null) {
+                        toast("请填写起始或结束页码")
+                        return@setOnClickListener
+                    }
+                    val a = (from ?: 1).coerceIn(1, item.pageCount)
+                    val b = (to ?: item.pageCount).coerceIn(1, item.pageCount)
+                    newSelection = (minOf(a, b)..maxOf(a, b)).toList().toIntArray()
+                }
                 item.fit = fit
                 item.rotate = rotate
                 item.sharpen = sharpen
                 item.orientation = orient
+                if (multiPage) item.selection = newSelection
                 preview?.let { item.pageScales[page0] = it.currentZoom }
+                // 选项已变：旧缩略图作废，首页按新设置重算，保证与预览/打印一致
+                item.thumb = null
                 renderItems()
                 if (previewPanel.boundItem === item) previewPanel.reopen()
+                dlg.dismiss()
             }
-            .setNegativeButton("取消", null)
-            .create()
-        dlg.setOnDismissListener { preview?.release() }
+        }
         dlg.show()
 
         if (isImage) {
@@ -1500,12 +1498,12 @@ class MainActivity : AppCompatActivity() {
                     "通过 USB OTG 线缆直接驱动 HP LaserJet Pro P1106，\n" +
                     "全程离线，无需 root，不依赖任何云服务。\n\n" +
                     "本版：\n" +
-                    "· 测试页固定单页、单份，含打印机与版本信息\n" +
-                    "· 断连恢复改为等已发送页打完再续打\n\n" +
+                    "· 锐化/去灰底统一作用于打印、主预览与列表缩略图\n" +
+                    "· 修复增强在不可变位图上被静默跳过、打印仍出原图的问题\n" +
+                    "· 多页文档页码选择并入文档选项\n\n" +
                     "上版修复：\n" +
-                    "· 发送期间自动读空打印机状态回传\n" +
-                    "· 每页改为独立打印作业，断线后只重发当前这一页\n" +
-                    "· 修正黑白反转导致整页全黑\n" +
+                    "· 断连后等旧作业释放，只补打未确认的剩余页\n" +
+                    "· 横向内容自动旋转进纵向纸张，预览与出纸一致\n" +
                     "· 支持一次勾选多张图片\n\n" +
                     "协议：Zenographics ZjStream（JBIG 压缩）\n" +
                     "编码器：${Zjs.nativeVersion()}"
