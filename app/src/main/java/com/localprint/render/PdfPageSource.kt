@@ -26,9 +26,9 @@ class PdfPageSource(
 
     private var pageIndex = -1
     private var page: PdfRenderer.Page? = null
+    private var closed = false
 
     private val rot: Int get() = ((rotateDeg % 360) + 360) % 360
-    private val swap: Boolean get() = rot == 90 || rot == 270
 
     override val pageCount: Int get() = renderer.pageCount
 
@@ -48,7 +48,8 @@ class PdfPageSource(
         val p = page(index)
         if (p.height <= 0) return 0.707f
         val a = p.width.toFloat() / p.height.toFloat()
-        return if (swap) 1f / a else a
+        // 原始页方向；用户 rotateDeg 只作用于纸内内容，不能反向改变纸张。
+        return a
     }
 
     @Synchronized
@@ -110,6 +111,8 @@ class PdfPageSource(
 
     @Synchronized
     override fun close() {
+        if (closed) return
+        closed = true
         runCatching { page?.close() }
         page = null
         pageIndex = -1

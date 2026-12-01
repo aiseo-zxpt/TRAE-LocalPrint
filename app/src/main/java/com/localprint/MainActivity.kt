@@ -39,23 +39,29 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
 import com.localprint.core.FitMode
+import com.localprint.core.JobPageRef
+import com.localprint.core.JobPages
 import com.localprint.core.Orientation
+import com.localprint.core.PageOrientation
 import com.localprint.core.PaperSize
 import com.localprint.core.PageRange
 import com.localprint.core.Quality
 import com.localprint.core.UsbPrinter
 import com.localprint.core.Zjs
 import com.localprint.print.ItemKind
+import com.localprint.print.ItemPreviewOptions
 import com.localprint.print.PrintEngine
 import com.localprint.print.PrintException
 import com.localprint.print.PrintItem
 import com.localprint.print.PrintSettings
+import com.localprint.render.BitmapPageSource
 import com.localprint.render.DocxConverter
 import com.localprint.render.ImageLoader
 import com.localprint.render.PageSource
 import com.localprint.render.PdfPageSource
 import com.localprint.core.Frame
 import com.localprint.ui.ImageOptionsPreview
+import com.localprint.ui.LayoutChoiceAdapter
 import com.localprint.ui.PreviewPanel
 import com.localprint.util.Diag
 import java.io.File
@@ -72,7 +78,8 @@ class MainActivity : AppCompatActivity() {
     private val io = Executors.newSingleThreadExecutor()
     private val ui = Handler(Looper.getMainLooper())
 
-    private val items = mutableListOf<PrintItem>()
+    // 预览在后台线程取快照；CopyOnWrite 保证增删条目时不会迭代到一半。
+    private val items = java.util.concurrent.CopyOnWriteArrayList<PrintItem>()
     private var device: UsbDevice? = null
 
     private lateinit var statusText: TextView
@@ -219,10 +226,10 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
         if (isFinishing) com.localprint.core.UsbShared.mainAlive = false
         runCatching { unregisterReceiver(usbStateReceiver) }
+        previewPanel.release()
         if (isFinishing) {
             settingsDialog?.dismiss()
             settingsDialog = null
-            previewPanel.release()
             usb.close()
             io.shutdownNow()
         }
@@ -290,7 +297,14 @@ class MainActivity : AppCompatActivity() {
             this,
             findViewById<View>(R.id.mainScroll).rootView,
             { items.toList() },
-            { currentSettings() }
+            { currentSettings() },
+            onSelectionChanged = { target ->
+                if (selectedItem !== target) {
+                    selectedItem = target
+                    renderItems()
+                }
+            },
+            onOpenOptions = { target, pageIndex -> showItemOptions(target, pageIndex) }
         )
 
         btnConnect.setOnClickListener { connect() }
@@ -335,8 +349,13 @@ class MainActivity : AppCompatActivity() {
         spPaper.adapter = adapter(PaperSize.values().map { it.label })
         spOrientation.adapter = adapter(Orientation.values().map { it.label })
         spQuality.adapter = adapter(Quality.values().map { it.label })
-        // N-up 拼版：单张 / 2 / 4 / 6 / 8 / 9 版，索引与 SheetLayout.SUPPORTED 对齐
-        spLayout.adapter = adapter(listOf("单张", "2 版/张", "4 版/张", "6 版/张", "8 版/张", "9 版/张"))
+        // 展开时用整纸格线和页序数字展示布局；收起后仍显示“2 版/张”等摘要。
+        spLayout.adapter = LayoutChoiceAdapter(
+            this,
+            listOf("单张", "2 版/张", "4 版/张", "6 版/张", "8 版/张", "9 版/张"),
+            { layoutIconLandscape() },
+            { spLayoutOrder.selectedItemPosition == 1 }
+        )
         spLayoutOrder.adapter = adapter(listOf("先横后竖", "先竖后横"))
 
         spPaper.setSelection(prefs.getInt("paper", 0).coerceIn(0, PaperSize.values().size - 1))
@@ -406,6 +425,15 @@ class MainActivity : AppCompatActivity() {
         updateSummary()
     }
 
+    /** 布局示意图也跟随整批纸向；AUTO 用首页原始缩略图的方向，不看条目旋转。 */
+    private fun layoutIconLandscape(): Boolean {
+        val orientation = Orientation.values()[spOrientation.selectedItemPosition.coerceIn(0, 2)]
+        if (orientation != Orientation.AUTO) return orientation == Orientation.LANDSCAPE
+        val first = items.firstOrNull { it.selectedPages().isNotEmpty() } ?: return false
+        val thumb = first.thumb ?: return false
+        return !thumb.isRecycled && thumb.width.toFloat() / thumb.height.toFloat() > 1.02f
+    }
+
     /** 当前布局版数（1=单张）。 */
     private fun layoutPages(): Int =
         com.localprint.core.SheetLayout.SUPPORTED[
@@ -414,6 +442,7 @@ class MainActivity : AppCompatActivity() {
 
     /** 底部操作条上的两行设置摘要。 */
     private fun updateSummary() {
+        (spLayout.adapter as? LayoutChoiceAdapter)?.notifyDataSetChanged()
         val paper = PaperSize.values()[spPaper.selectedItemPosition.coerceIn(0, PaperSize.values().size - 1)]
         val orient = Orientation.values()[spOrientation.selectedItemPosition.coerceIn(0, 2)]
         val quality = Quality.values()[spQuality.selectedItemPosition.coerceIn(0, 1)]
@@ -936,20 +965,46 @@ class MainActivity : AppCompatActivity() {
                 // Word 的中间 PDF 只服务于这一个条目，移除时一并删除
                 item.pdfFile?.let { runCatching { it.delete() } }
                 renderItems()
+                // 移除的即使不是当前绑定条目，也可能改变 AUTO 首页或 N-up 整纸内容。
+                previewPanel.refresh()
             }
             .setNegativeButton("取消", null)
             .show()
     }
+
+    private data class ItemOptionsDraft(
+        var fit: FitMode,
+        var rotate: Int,
+        var sharpen: Int,
+        var orientation: Orientation,
+        val pageScales: MutableMap<Int, Float>,
+        var selection: IntArray?,
+        var custom: Boolean,
+        var from: String,
+        var to: String
+    ) {
+        fun toPreviewOptions(): ItemPreviewOptions = ItemPreviewOptions(
+            fit = fit,
+            rotate = rotate,
+            sharpen = sharpen,
+            orientation = orientation,
+            pageScales = pageScales.toMap()
+        )
+    }
+
+    private data class ItemOptionsSnapshot(
+        val pages: List<JobPageRef<PrintItem>>,
+        val options: Map<PrintItem, ItemPreviewOptions>
+    )
 
     /**
      * Options sheet for every item kind. Images reuse the decoded bitmap,
      * PDF/Word render page 1 through PdfPageSource with the same fit / rotate /
      * sharpen controls. 多页文档的页码范围也在这里设置（原"⋯"菜单入口已并入）。
      */
-    private fun showItemOptions(item: PrintItem) {
+    private fun showItemOptions(item: PrintItem, initialPage: Int? = null) {
         selectedItem = item
         renderItems()
-        val isImage = item.kind == ItemKind.IMAGE
         val view = LayoutInflater.from(this).inflate(R.layout.dialog_image_options, null, false)
         val previewIv = view.findViewById<ImageView>(R.id.ivPreview)
         val tvOptZoom = view.findViewById<TextView>(R.id.tvOptZoom)
@@ -960,64 +1015,233 @@ class MainActivity : AppCompatActivity() {
         val tvRotate = view.findViewById<TextView>(R.id.tvRotate)
         val btnRotate = view.findViewById<View>(R.id.btnRotate)
         val sbOptZoom = view.findViewById<SeekBar>(R.id.sbOptZoom)
-
-        var fit = item.fit
-        var rotate = item.rotate
-        var sharpen = item.sharpen
-        var orient: Orientation = item.orientation ?: Orientation.AUTO
-        var preview: ImageOptionsPreview? = null
-        val page0 = item.selectedPages().firstOrNull() ?: 0
-
-        // 本面板使用独立的设置副本，方向可在此覆盖，不影响全局设置
-        val dlgSettings = currentSettings()
-        dlgSettings.orientation = orient
-
-        when (fit) {
-            FitMode.FIT -> rgFit.check(R.id.rbFit)
-            FitMode.FILL -> rgFit.check(R.id.rbFill)
-            FitMode.STRETCH -> rgFit.check(R.id.rbStretch)
-        }
-        when (orient) {
-            Orientation.PORTRAIT -> rgOrient.check(R.id.rbOrientPortrait)
-            Orientation.LANDSCAPE -> rgOrient.check(R.id.rbOrientLandscape)
-            else -> rgOrient.check(R.id.rbOrientAuto)
-        }
-        sbSharpen.progress = sharpen
-        tvSharpen.text = sharpen.toString()
-        tvRotate.text = "$rotate°"
-
-        // 页码范围：多页文档在选项面板内直接设置（与锐化等选项同组），单页不显示
-        val rbAll = view.findViewById<android.widget.RadioButton>(R.id.rbAll)
         val rbCustom = view.findViewById<android.widget.RadioButton>(R.id.rbCustom)
+        val rgMode = view.findViewById<android.widget.RadioGroup>(R.id.rgMode)
         val etFrom = view.findViewById<EditText>(R.id.etFrom)
         val etTo = view.findViewById<EditText>(R.id.etTo)
-        val multiPage = item.pageCount > 1
-        view.findViewById<View>(R.id.pageRangeSection).visibility =
-            if (multiPage) View.VISIBLE else View.GONE
-        if (multiPage) {
-            view.findViewById<TextView>(R.id.tvRangeInfo).text =
-                "共 ${item.pageCount} 页，默认打印全部"
-            val sel = item.selection
-            if (sel == null || sel.isEmpty()) {
-                rbAll.isChecked = true
-            } else {
-                rbCustom.isChecked = true
-                etFrom.setText(sel.minOrNull().toString())
-                etTo.setText(sel.maxOrNull().toString())
-            }
-            etFrom.isEnabled = rbCustom.isChecked
-            etTo.isEnabled = rbCustom.isChecked
-            view.findViewById<android.widget.RadioGroup>(R.id.rgMode)
-                .setOnCheckedChangeListener { _, _ ->
-                    etFrom.isEnabled = rbCustom.isChecked
-                    etTo.isEnabled = rbCustom.isChecked
-                }
+        val pageRangeSection = view.findViewById<View>(R.id.pageRangeSection)
+        val tvRangeInfo = view.findViewById<TextView>(R.id.tvRangeInfo)
+
+        val drafts = LinkedHashMap<PrintItem, ItemOptionsDraft>()
+        val previewSnapshot = java.util.concurrent.atomic.AtomicReference(
+            ItemOptionsSnapshot(emptyList(), emptyMap())
+        )
+        fun draftFor(target: PrintItem): ItemOptionsDraft = drafts.getOrPut(target) {
+            val selection = target.selection?.copyOf()
+            ItemOptionsDraft(
+                fit = target.fit,
+                rotate = target.rotate,
+                sharpen = target.sharpen,
+                orientation = target.orientation ?: Orientation.AUTO,
+                pageScales = target.pageScales.toMutableMap(),
+                selection = selection,
+                custom = selection != null && selection.isNotEmpty(),
+                from = selection?.minOrNull()?.toString().orEmpty(),
+                to = selection?.maxOrNull()?.toString().orEmpty()
+            )
         }
 
-        sbOptZoom.progress = ((item.scaleFor(page0) * 100).roundToInt() - 30).coerceIn(0, 270)
+        /** 草稿页序只由 UI 线程计算；无效输入沿用该草稿上一份有效范围。 */
+        fun selectedPagesFor(target: PrintItem): List<Int> {
+            val draft = drafts[target] ?: return target.selectedPages()
+            if (target.pageCount <= 1) return if (target.pageCount == 1) listOf(0) else emptyList()
+            if (!draft.custom) return (0 until target.pageCount).toList()
+            val fromText = draft.from.trim()
+            val toText = draft.to.trim()
+            val from = fromText.toIntOrNull()
+            val to = toText.toIntOrNull()
+            if ((fromText.isNotEmpty() && from == null) ||
+                (toText.isNotEmpty() && to == null) || (from == null && to == null)
+            ) {
+                return draft.selection?.map { it - 1 } ?: target.selectedPages()
+            }
+            val a = (from ?: 1).coerceIn(1, target.pageCount)
+            val b = (to ?: target.pageCount).coerceIn(1, target.pageCount)
+            val selection = (minOf(a, b)..maxOf(a, b)).toList()
+            draft.selection = selection.toIntArray()
+            return selection.map { it - 1 }
+        }
+
+        /** 一次性冻结页序和全部参数，渲染线程不再访问可变草稿。 */
+        fun refreshPreviewSnapshot() {
+            val pages = JobPages.of(items.toList()) { selectedPagesFor(it) }
+            val options = items.toList().associateWith { target ->
+                drafts[target]?.toPreviewOptions() ?: ItemPreviewOptions.from(target)
+            }
+            previewSnapshot.set(ItemOptionsSnapshot(pages, options))
+        }
+
+        var activeItem: PrintItem? = null
+        var activePage = 0
+        var preview: ImageOptionsPreview? = null
+        var previewGeneration = 0
+        var syncingControls = false
+
+        // 本面板使用独立的设置副本；条目横/竖只作用于内容，全局纸向保持不变
+        val dlgSettings = currentSettings()
+        val dlg = AlertDialog.Builder(this)
+            .setTitle(if (item.kind == ItemKind.IMAGE) "图片打印选项" else "文档打印选项")
+            .setView(view)
+            .setPositiveButton("确定", null)
+            .setNegativeButton("取消", null)
+            .setNeutralButton("重置", null)
+            .create()
+
+        fun captureControls() {
+            val target = activeItem ?: return
+            val draft = drafts.getValue(target)
+            preview?.let { draft.pageScales[activePage] = it.currentZoom }
+            draft.custom = rbCustom.isChecked
+            draft.from = etFrom.text.toString()
+            draft.to = etTo.text.toString()
+        }
+
+        fun syncControls(target: PrintItem, draft: ItemOptionsDraft) {
+            syncingControls = true
+            dlg.setTitle(if (target.kind == ItemKind.IMAGE) "图片打印选项" else "文档打印选项")
+            when (draft.fit) {
+                FitMode.FIT -> rgFit.check(R.id.rbFit)
+                FitMode.FILL -> rgFit.check(R.id.rbFill)
+                FitMode.STRETCH -> rgFit.check(R.id.rbStretch)
+            }
+            when (draft.orientation) {
+                Orientation.PORTRAIT -> rgOrient.check(R.id.rbOrientPortrait)
+                Orientation.LANDSCAPE -> rgOrient.check(R.id.rbOrientLandscape)
+                else -> rgOrient.check(R.id.rbOrientAuto)
+            }
+            sbSharpen.progress = draft.sharpen
+            tvSharpen.text = draft.sharpen.toString()
+            tvRotate.text = "${draft.rotate}°"
+            val zoom = draft.pageScales[activePage] ?: 1f
+            sbOptZoom.progress = ((zoom * 100).roundToInt() - 30).coerceIn(0, 270)
+            tvOptZoom.text = "${(zoom * 100).roundToInt()}%"
+
+            val multiPage = target.pageCount > 1
+            pageRangeSection.visibility = if (multiPage) View.VISIBLE else View.GONE
+            tvRangeInfo.text = "共 ${target.pageCount} 页，默认打印全部"
+            rgMode.check(if (draft.custom) R.id.rbCustom else R.id.rbAll)
+            etFrom.setText(draft.from)
+            etTo.setText(draft.to)
+            etFrom.isEnabled = draft.custom
+            etTo.isEnabled = draft.custom
+            syncingControls = false
+        }
+
+        fun activate(target: PrintItem, requestedPage: Int?) {
+            captureControls()
+            previewGeneration++
+            preview?.release()
+            preview = null
+
+            activeItem = target
+            val draft = draftFor(target)
+            refreshPreviewSnapshot()
+            val selectedPages = previewSnapshot.get().pages
+                .filter { it.item === target }
+                .map { it.pageIndex }
+            activePage = requestedPage?.takeIf { it in selectedPages }
+                ?: selectedPages.firstOrNull() ?: 0
+            if (selectedItem !== target) {
+                selectedItem = target
+                renderItems()
+            }
+            syncControls(target, draft)
+            val generation = previewGeneration
+            val targetPage = activePage
+
+            if (target.kind == ItemKind.IMAGE) {
+                io.execute {
+                    val bmp = ImageLoader.loadSmall(this, target.uri, 1600)
+                    ui.post {
+                        if (generation != previewGeneration || activeItem !== target || !dlg.isShowing) {
+                            bmp?.recycle()
+                            return@post
+                        }
+                        if (bmp == null) {
+                            toast("无法读取该图片")
+                            return@post
+                        }
+                        preview = ImageOptionsPreview(
+                            this, previewIv, bmp, { dlgSettings },
+                            draft.fit, draft.rotate, draft.pageScales[targetPage] ?: 1f,
+                            sharpen = draft.sharpen,
+                            contentOrientation = draft.orientation,
+                            sheetLandscapeProvider = { src, index, settings ->
+                                resolveSheetLandscape(
+                                    settings, target, index, src,
+                                    jobPages = previewSnapshot.get().pages
+                                )
+                            },
+                            targetItem = target,
+                            jobPagesProvider = { previewSnapshot.get().pages },
+                            jobSourceOpener = { cellItem, options ->
+                                openPreviewJobSource(cellItem, options)
+                            },
+                            cellOptionsProvider = { cellItem ->
+                                previewSnapshot.get().options.getValue(cellItem)
+                            },
+                            onPageSelected = { ref ->
+                                if (generation == previewGeneration && dlg.isShowing) {
+                                    activate(ref.item, ref.pageIndex)
+                                }
+                            }
+                        ) { z ->
+                            if (generation == previewGeneration &&
+                                activeItem === target && activePage == targetPage
+                            ) {
+                                tvOptZoom.text = "${(z * 100).roundToInt()}%"
+                                draft.pageScales[targetPage] = z
+                                refreshPreviewSnapshot()
+                            }
+                        }
+                    }
+                }
+            } else {
+                preview = ImageOptionsPreview(
+                    this, previewIv, null, { dlgSettings },
+                    draft.fit, draft.rotate, draft.pageScales[targetPage] ?: 1f,
+                    sourceFactory = { f, r -> openItemSource(target, f, r) },
+                    sharpen = draft.sharpen,
+                    pageIndex = targetPage,
+                    contentOrientation = draft.orientation,
+                    sheetLandscapeProvider = { src, index, settings ->
+                        resolveSheetLandscape(
+                            settings, target, index, src,
+                            jobPages = previewSnapshot.get().pages
+                        )
+                    },
+                    targetItem = target,
+                    jobPagesProvider = { previewSnapshot.get().pages },
+                    jobSourceOpener = { cellItem, options ->
+                        openPreviewJobSource(cellItem, options)
+                    },
+                    cellOptionsProvider = { cellItem ->
+                        previewSnapshot.get().options.getValue(cellItem)
+                    },
+                    onPageSelected = { ref ->
+                        if (generation == previewGeneration && dlg.isShowing) {
+                            activate(ref.item, ref.pageIndex)
+                        }
+                    }
+                ) { z ->
+                    if (generation == previewGeneration &&
+                        activeItem === target && activePage == targetPage
+                    ) {
+                        tvOptZoom.text = "${(z * 100).roundToInt()}%"
+                        draft.pageScales[targetPage] = z
+                        refreshPreviewSnapshot()
+                    }
+                }
+            }
+        }
+
         sbOptZoom.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(s: SeekBar?, p: Int, u: Boolean) {
-                if (u) preview?.setZoom((p + 30) / 100f)
+                if (!u || syncingControls) return
+                val z = (p + 30) / 100f
+                activeItem?.let { drafts.getValue(it).pageScales[activePage] = z }
+                tvOptZoom.text = "${(z * 100).roundToInt()}%"
+                preview?.setZoom(z)
             }
 
             override fun onStartTrackingTouch(s: SeekBar?) {}
@@ -1025,134 +1249,172 @@ class MainActivity : AppCompatActivity() {
         })
 
         rgFit.setOnCheckedChangeListener { _, id ->
-            fit = when (id) {
-                R.id.rbFill -> FitMode.FILL
-                R.id.rbStretch -> FitMode.STRETCH
-                else -> FitMode.FIT
+            if (!syncingControls) {
+                activeItem?.let { target ->
+                    val draft = drafts.getValue(target)
+                    draft.fit = when (id) {
+                        R.id.rbFill -> FitMode.FILL
+                        R.id.rbStretch -> FitMode.STRETCH
+                        else -> FitMode.FIT
+                    }
+                    refreshPreviewSnapshot()
+                    preview?.setFit(draft.fit)
+                }
             }
-            preview?.setFit(fit)
         }
         rgOrient.setOnCheckedChangeListener { _, id ->
-            orient = when (id) {
-                R.id.rbOrientPortrait -> Orientation.PORTRAIT
-                R.id.rbOrientLandscape -> Orientation.LANDSCAPE
-                // 选“自动”就明确按本图长宽比决定横竖，不再回落到全局方向，
-                // 否则底部切横/竖时条目仍按旧值走，看起来像“预览生效、打印不生效”。
-                else -> Orientation.AUTO
+            if (!syncingControls) {
+                activeItem?.let { target ->
+                    val draft = drafts.getValue(target)
+                    draft.orientation = when (id) {
+                        R.id.rbOrientPortrait -> Orientation.PORTRAIT
+                        R.id.rbOrientLandscape -> Orientation.LANDSCAPE
+                        // 第一层只决定内容在自己的页面/格子里的横竖，不能改变整批纸张。
+                        else -> Orientation.AUTO
+                    }
+                    refreshPreviewSnapshot()
+                    preview?.setContentOrientation(draft.orientation)
+                }
             }
-            dlgSettings.orientation = orient
-            preview?.refresh()
         }
         sbSharpen.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(s: SeekBar?, p: Int, u: Boolean) {
-                sharpen = p
+                if (syncingControls) return
+                val target = activeItem ?: return
+                val draft = drafts.getValue(target)
+                draft.sharpen = p
                 tvSharpen.text = p.toString()
+                refreshPreviewSnapshot()
                 if (u) preview?.setSharpen(p)
             }
             override fun onStartTrackingTouch(s: SeekBar?) {}
             override fun onStopTrackingTouch(s: SeekBar?) {}
         })
         btnRotate.setOnClickListener {
-            rotate = (rotate + 90) % 360
-            tvRotate.text = "$rotate°"
-            preview?.setRotate(rotate)
+            val target = activeItem ?: return@setOnClickListener
+            val draft = drafts.getValue(target)
+            draft.rotate = (draft.rotate + 90) % 360
+            tvRotate.text = "${draft.rotate}°"
+            refreshPreviewSnapshot()
+            preview?.setRotate(draft.rotate)
         }
+        rgMode.setOnCheckedChangeListener { _, _ ->
+            if (!syncingControls) {
+                activeItem?.let { target ->
+                    captureControls()
+                    drafts.getValue(target).custom = rbCustom.isChecked
+                    activate(target, activePage)
+                }
+            }
+            etFrom.isEnabled = rbCustom.isChecked
+            etTo.isEnabled = rbCustom.isChecked
+        }
+        val rangeWatcher = object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: android.text.Editable?) {
+                if (syncingControls) return
+                val target = activeItem ?: return
+                val draft = drafts.getValue(target)
+                draft.custom = rbCustom.isChecked
+                draft.from = etFrom.text.toString()
+                draft.to = etTo.text.toString()
+                refreshPreviewSnapshot()
+                val selectedPages = previewSnapshot.get().pages
+                    .filter { it.item === target }
+                    .map { it.pageIndex }
+                if (activePage !in selectedPages) {
+                    activate(target, selectedPages.firstOrNull())
+                } else {
+                    preview?.refresh()
+                }
+            }
+        }
+        etFrom.addTextChangedListener(rangeWatcher)
+        etTo.addTextChangedListener(rangeWatcher)
 
-        // "重置"在弹窗按钮栏最左侧（Material 中立按钮位），只重置当前这一个
-        // 图片/文件的全部选项：缩放方式、纸张方向、锐化、旋转、所有页缩放、页码范围。
-        // 不直接改 item：点了"取消"就什么都不会生效。
-        var resetRequested = false
-        val dlg = AlertDialog.Builder(this)
-            .setTitle(if (isImage) "图片打印选项" else "文档打印选项")
-            .setView(view)
-            .setPositiveButton("确定", null)
-            .setNegativeButton("取消", null)
-            .setNeutralButton("重置", null)
-            .create()
-        dlg.setOnDismissListener { preview?.release() }
-        // 自己接管"确定"：页码输错时提示并保持弹窗，不能静默当成"全部页"
+        dlg.setOnDismissListener {
+            previewGeneration++
+            preview?.release()
+            preview = null
+            val target = activeItem
+            if (target != null && items.contains(target) &&
+                (previewPanel.boundItem !== target || previewPanel.boundPage != activePage)
+            ) {
+                previewPanel.bind(target, scrollToPanel = null, initialPage = activePage)
+            }
+        }
+        // 自己接管"确定"：先验证所有草稿，任何一项无效都不写回。
         dlg.setOnShowListener {
             dlg.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
-                rgFit.check(R.id.rbFit)
-                rgOrient.check(R.id.rbOrientAuto)
-                sbSharpen.progress = 0
-                sbOptZoom.progress = 70
-                rotate = 0
-                tvRotate.text = "0°"
-                if (multiPage) {
-                    rbAll.isChecked = true
-                    etFrom.text.clear()
-                    etTo.text.clear()
-                }
-                resetRequested = true
+                val target = activeItem ?: return@setOnClickListener
+                val draft = drafts.getValue(target)
+                draft.fit = FitMode.FIT
+                draft.rotate = 0
+                draft.sharpen = 0
+                draft.orientation = Orientation.AUTO
+                draft.pageScales.clear()
+                draft.selection = null
+                draft.custom = false
+                draft.from = ""
+                draft.to = ""
+                refreshPreviewSnapshot()
+                syncControls(target, draft)
                 preview?.reset()
             }
             dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                var newSelection: IntArray? = null
-                if (multiPage && rbCustom.isChecked) {
-                    val fromText = etFrom.text.toString().trim()
-                    val toText = etTo.text.toString().trim()
-                    val from = fromText.toIntOrNull()
-                    val to = toText.toIntOrNull()
-                    if ((fromText.isNotEmpty() && from == null) ||
-                        (toText.isNotEmpty() && to == null)
-                    ) {
-                        toast("页码必须是数字")
-                        return@setOnClickListener
+                captureControls()
+                val selections = HashMap<PrintItem, IntArray?>()
+                for ((target, draft) in drafts) {
+                    var newSelection: IntArray? = null
+                    if (target.pageCount > 1 && draft.custom) {
+                        val fromText = draft.from.trim()
+                        val toText = draft.to.trim()
+                        val from = fromText.toIntOrNull()
+                        val to = toText.toIntOrNull()
+                        if ((fromText.isNotEmpty() && from == null) ||
+                            (toText.isNotEmpty() && to == null)
+                        ) {
+                            if (activeItem !== target) activate(target, null)
+                            toast("页码必须是数字")
+                            return@setOnClickListener
+                        }
+                        if (from == null && to == null) {
+                            if (activeItem !== target) activate(target, null)
+                            toast("请填写起始或结束页码")
+                            return@setOnClickListener
+                        }
+                        val a = (from ?: 1).coerceIn(1, target.pageCount)
+                        val b = (to ?: target.pageCount).coerceIn(1, target.pageCount)
+                        newSelection = (minOf(a, b)..maxOf(a, b)).toList().toIntArray()
                     }
-                    if (from == null && to == null) {
-                        toast("请填写起始或结束页码")
-                        return@setOnClickListener
-                    }
-                    val a = (from ?: 1).coerceIn(1, item.pageCount)
-                    val b = (to ?: item.pageCount).coerceIn(1, item.pageCount)
-                    newSelection = (minOf(a, b)..maxOf(a, b)).toList().toIntArray()
+                    selections[target] = newSelection
                 }
-                item.fit = fit
-                item.rotate = rotate
-                item.sharpen = sharpen
-                item.orientation = orient
-                if (multiPage) item.selection = newSelection
-                // 重置过：该条目所有页的缩放一并清回 100%，不只是当前预览页
-                if (resetRequested) item.pageScales.clear()
-                preview?.let { item.pageScales[page0] = it.currentZoom }
-                // 选项已变：旧缩略图作废，首页按新设置重算，保证与预览/打印一致
-                item.thumb = null
+
+                // 所有草稿均合法后才统一写回，取消或校验失败不会留下部分修改。
+                for ((target, draft) in drafts) {
+                    target.fit = draft.fit
+                    target.rotate = draft.rotate
+                    target.sharpen = draft.sharpen
+                    target.orientation = draft.orientation
+                    if (target.pageCount > 1) {
+                        draft.selection = selections[target]?.copyOf()
+                        target.selection = selections[target]
+                    }
+                    target.pageScales.clear()
+                    target.pageScales.putAll(draft.pageScales)
+                    // 选项已变：旧缩略图作废，首页按新设置重算，保证与预览/打印一致
+                    target.thumb = null
+                }
                 renderItems()
-                if (previewPanel.boundItem === item) previewPanel.reopen()
+                val bound = previewPanel.boundItem
+                if (bound != null && drafts.containsKey(bound)) previewPanel.reopen()
+                else previewPanel.refresh() // 非绑定条目也可能属于当前拼版，或是 AUTO 的首页
                 dlg.dismiss()
             }
         }
         dlg.show()
-
-        if (isImage) {
-            io.execute {
-                val bmp = ImageLoader.loadSmall(this, item.uri, 1600)
-                ui.post {
-                    if (bmp == null) {
-                        toast("无法读取该图片")
-                        return@post
-                    }
-                    if (!dlg.isShowing) {
-                        bmp.recycle()
-                        return@post
-                    }
-                    preview = ImageOptionsPreview(
-                        this, previewIv, bmp, { dlgSettings },
-                        fit, rotate, item.scaleFor(page0), sharpen = sharpen
-                    ) { z -> tvOptZoom.text = "${(z * 100).roundToInt()}%" }
-                }
-            }
-        } else {
-            preview = ImageOptionsPreview(
-                this, previewIv, null, { dlgSettings },
-                fit, rotate, item.scaleFor(page0),
-                sourceFactory = { f, r -> openItemSource(item, f, r) },
-                sharpen = sharpen,
-                // 预览选中的第一页，而不是永远第 1 页
-                pageIndex = page0
-            ) { z -> tvOptZoom.text = "${(z * 100).roundToInt()}%" }
-        }
+        activate(item, initialPage)
     }
 
     /** Opens a fresh PDF renderer (Word items render their converted PDF). */
@@ -1163,7 +1425,72 @@ class MainActivity : AppCompatActivity() {
                 ParcelFileDescriptor.open(it, ParcelFileDescriptor.MODE_READ_ONLY)
             }
         } ?: throw IllegalStateException("pfd")
-        return PdfPageSource(pfd, fit, rotate)
+        return try {
+            PdfPageSource(pfd, fit, rotate)
+        } catch (t: Throwable) {
+            runCatching { pfd.close() }
+            throw t
+        }
+    }
+
+    /** 与打印 buildWork 相同的整份页序，供选项弹窗显示真实拼版。 */
+    private fun previewJobPages(): List<JobPageRef<PrintItem>> =
+        JobPages.of(items.toList()) { it.selectedPages() }
+
+    /** 选项拼版中的其它条目：独立 source，由弹窗渲染结束后统一关闭。 */
+    private fun openPreviewJobSource(item: PrintItem, options: ItemPreviewOptions): PageSource {
+        if (item.kind == ItemKind.IMAGE) {
+            val target = when (layoutPages()) {
+                2 -> 1600
+                4 -> 1200
+                6 -> 1000
+                8 -> 900
+                else -> 850
+            }
+            val bmp = ImageLoader.loadSmall(this, item.uri, target)
+                ?: throw IllegalStateException("无法解码图片")
+            return BitmapPageSource(
+                ImageLoader.enhanced(bmp, options.sharpen), options.fit, options.rotate
+            )
+        }
+        return openItemSource(item, options.fit, options.rotate)
+    }
+
+    /**
+     * 与打印/首页预览相同：AUTO 只看整份作业第一页的原始方向，后续页统一沿用。
+     * 条目自己的横竖和手动旋转不参与这里的判断。
+     */
+    private fun resolveSheetLandscape(
+        settings: PrintSettings,
+        currentItem: PrintItem,
+        currentIndex: Int,
+        currentSource: PageSource,
+        jobPages: List<JobPageRef<PrintItem>>? = null
+    ): Boolean {
+        if (settings.orientation != Orientation.AUTO) {
+            return PageOrientation.sheetLandscape(settings.orientation, 0.75f)
+        }
+        val first = (jobPages ?: previewJobPages()).firstOrNull()
+            ?: return currentSource.aspect(currentIndex) > 1.02f
+        val firstItem = first.item
+        val firstIndex = first.pageIndex
+        if (firstItem === currentItem && firstIndex == currentIndex) {
+            return currentSource.aspect(currentIndex) > 1.02f
+        }
+        val temp = runCatching {
+            if (firstItem.kind == ItemKind.IMAGE) {
+                val bmp = ImageLoader.loadSmall(this, firstItem.uri, 64)
+                    ?: throw IllegalStateException("image")
+                BitmapPageSource(bmp, firstItem.fit, 0)
+            } else {
+                openItemSource(firstItem, firstItem.fit, 0)
+            }
+        }.getOrNull() ?: return currentSource.aspect(currentIndex) > 1.02f
+        return try {
+            temp.aspect(firstIndex) > 1.02f
+        } finally {
+            runCatching { temp.close() }
+        }
     }
 
     // ---------------------------------------------------------------- print
@@ -1217,15 +1544,27 @@ class MainActivity : AppCompatActivity() {
 
     /**
      * 按引擎的作业页序（份 → 文件 → 页）截取从 [resumeStart]（0 基，单位=张）起的剩余页，
-     * 重建一份“只含未确认页”的打印项列表。份数在此已展开，重打时用 copies = 1。
+     * 重建“只含未确认页”的打印项，并返回重打份数。
+     * 单份拼版/普通多份可展开为 copies=1；多份拼版保留份边界，从当前份整份续打。
      * 拼版时一张 = N 个文档页，先把张号换算成文档页起点；起点是保守下限（可能重复），绝不跳页。
      */
     private fun buildRemainingJob(
         job: List<PrintItem>,
         settings: PrintSettings,
         resumeStart: Int
-    ): List<PrintItem> {
-        val docStart = com.localprint.core.SheetLayout.docStartForSheet(resumeStart, settings.layoutPages)
+    ): Pair<List<PrintItem>, Int> {
+        val pagesPerCopy = job.sumOf { it.selectedPages().size }
+        // 多份 N-up 必须保留份边界：从当前份起整份续打，保留后续份数。
+        // 可能重复当前份已确认页，但绝不会把前一份余页与后一份错拼。
+        if (settings.layoutPages > 1 && settings.copies > 1) {
+            val sheetsPerCopy = com.localprint.core.SheetLayout.sheetCount(pagesPerCopy, settings.layoutPages)
+            val resumeCopy = if (sheetsPerCopy > 0) resumeStart / sheetsPerCopy else 0
+            val copiesLeft = (settings.copies - resumeCopy).coerceIn(1, settings.copies)
+            return job.toList() to copiesLeft
+        }
+        val docStart = com.localprint.core.SheetLayout.docStartForSheet(
+            resumeStart, settings.layoutPages, settings.copies, pagesPerCopy
+        )
         val remaining = ArrayList<PrintItem>()
         var global = 0
         for (copy in 1..settings.copies) {
@@ -1247,7 +1586,7 @@ class MainActivity : AppCompatActivity() {
                 remaining += clone
             }
         }
-        return remaining
+        return remaining to 1
     }
 
     /**
@@ -1335,15 +1674,16 @@ class MainActivity : AppCompatActivity() {
                     if (clearListOnSuccess) clearPrintList()
                     toast("数据传输完成，可以拔 USB 线了")
                 } else {
-                    // 断连恢复后再次失败：按引擎给出的保守起点重建“剩余页”，
-                    // 用同一份设置（份数已展开，因此重打时 copies=1）重新下发。
+                    // 单份可精确截取余页；多份拼版从当前份起整份续打，保留份边界。
                     val start = engineRef?.resumeStartPage ?: 0
                     val total = engineRef?.totalPages ?: 0
-                    val remaining = if (offerResume && start in 1 until total) {
+                    val remainingJob = if (offerResume && start in 1 until total) {
                         buildRemainingJob(job, settings, start)
                     } else {
-                        emptyList()
+                        Pair(emptyList(), 0)
                     }
+                    val remaining = remainingJob.first
+                    val remainingCopies = remainingJob.second
                     val builder = AlertDialog.Builder(this)
                         .setTitle("打印未完成")
                         .setMessage(message)
@@ -1354,7 +1694,7 @@ class MainActivity : AppCompatActivity() {
                                 remaining,
                                 PrintSettings(
                                     settings.paper, settings.orientation, settings.quality,
-                                    settings.density, settings.econoMode, 1,
+                                    settings.density, settings.econoMode, remainingCopies,
                                     settings.layoutPages, settings.layoutColumnFirst
                                 ),
                                 clearListOnSuccess = false

@@ -75,6 +75,66 @@ class CoreLogicTest {
         assertTrue(forced.rasterW.toFloat() / forced.dpiX < forced.rasterH.toFloat() / forced.dpiY)
     }
 
+    @Test
+    fun manualRotationNeverChangesAutoSheetDirection() {
+        for (rawAspect in listOf(1.5f, 0.6667f)) {
+            val sheet = Frame.choose(PaperSize.A4, Quality.HIGH, Orientation.AUTO, rawAspect)
+            val renderedAngles = listOf(0, 90, 180, 270).map { manual ->
+                // PageSource 只叠加手动角度；aspect 始终传原始方向，不再随旋转翻转。
+                (sheet.contentRotateDeg + manual) % 360
+            }
+            assertEquals(
+                if (rawAspect > 1f) listOf(90, 180, 270, 0)
+                else listOf(0, 90, 180, 270),
+                renderedAngles
+            )
+            assertEquals(4, renderedAngles.toSet().size)
+        }
+    }
+
+    @Test
+    fun itemOrientationOnlyBiasesContentInsideSameSheet() {
+        val sheet = Frame.of(PaperSize.A4, Quality.HIGH, true)
+        val auto = PageOrientation.itemFrame(sheet, Orientation.AUTO, 1.5f)
+        val portrait = PageOrientation.itemFrame(sheet, Orientation.PORTRAIT, 1.5f)
+        val landscape = PageOrientation.itemFrame(sheet, Orientation.LANDSCAPE, 1.5f)
+        assertFrame(sheet, auto)
+        assertEquals(90, auto.contentRotateDeg)
+        assertEquals(180, portrait.contentRotateDeg)
+        assertEquals(90, landscape.contentRotateDeg)
+        // 条目方向只改 contentRotateDeg，栅格尺寸和 dpi 必须与整批纸张一致。
+        assertEquals(sheet.rasterW, portrait.rasterW)
+        assertEquals(sheet.rasterH, portrait.rasterH)
+        assertEquals(sheet.dpiX, portrait.dpiX)
+        assertEquals(sheet.dpiY, portrait.dpiY)
+    }
+
+    @Test
+    fun mixedItemsShareOneResolvedSheetOrientation() {
+        // 第一张横图决定 AUTO 横向后，后面的竖图、竖文档不能重新选择纸张。
+        val jobLandscape = PageOrientation.sheetLandscape(Orientation.AUTO, 1.5f)
+        val sheet = Frame.of(PaperSize.A4, Quality.HIGH, jobLandscape)
+        val frames = listOf(1.5f, 0.6667f, 0.707f, 1.414f).map { rawAspect ->
+            PageOrientation.itemFrame(sheet, Orientation.AUTO, rawAspect)
+        }
+        for (frame in frames) {
+            assertEquals(sheet.rasterW, frame.rasterW)
+            assertEquals(sheet.rasterH, frame.rasterH)
+            assertEquals(90, frame.contentRotateDeg)
+        }
+        assertTrue(jobLandscape)
+    }
+
+    @Test
+    fun explicitItemContentOrientationUsesRawAspectOnly() {
+        assertEquals(90, PageOrientation.contentBias(Orientation.PORTRAIT, 1.5f))
+        assertEquals(0, PageOrientation.contentBias(Orientation.LANDSCAPE, 1.5f))
+        assertEquals(0, PageOrientation.contentBias(Orientation.PORTRAIT, 0.6667f))
+        assertEquals(90, PageOrientation.contentBias(Orientation.LANDSCAPE, 0.6667f))
+        assertEquals(0, PageOrientation.contentBias(Orientation.AUTO, 1.5f))
+        assertEquals(0, PageOrientation.contentBias(null, 0.6667f))
+    }
+
     private fun assertFrame(expected: Frame, actual: Frame) {
         assertEquals("rasterW", expected.rasterW, actual.rasterW)
         assertEquals("rasterH", expected.rasterH, actual.rasterH)

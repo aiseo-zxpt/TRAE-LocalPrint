@@ -21,7 +21,7 @@ import kotlin.math.min
 interface PageSource : Closeable {
     val pageCount: Int
 
-    /** width / height of the given page, used to pick portrait vs landscape. */
+    /** 原始内容（不含用户旋转）的 width / height，仅供两层方向计算使用。 */
     fun aspect(index: Int): Float
 
     /**
@@ -40,14 +40,8 @@ class BitmapPageSource(
 
     override val pageCount: Int = 1
 
-    override fun aspect(index: Int): Float {
-        val r = ((rotateDeg % 360) + 360) % 360
-        return if (r == 90 || r == 270) {
-            bitmap.height.toFloat() / bitmap.width
-        } else {
-            bitmap.width.toFloat() / bitmap.height
-        }
-    }
+    override fun aspect(index: Int): Float =
+        bitmap.width.toFloat() / bitmap.height.toFloat()
 
     override fun renderTile(index: Int, dest: Bitmap, frame: Frame, left: Int, top: Int, scale: Float) {
         val canvas = Canvas(dest)

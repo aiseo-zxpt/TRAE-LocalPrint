@@ -14,7 +14,9 @@ data class SheetCellPage(
     val source: PageSource,
     val index: Int,
     val scale: Float,
-    val sharpen: Int
+    val sharpen: Int,
+    /** 条目内部横/竖产生的 0°/90° 偏转；用户手动旋转已在 source 内。 */
+    val contentBias: Int = 0
 )
 
 /**
@@ -57,7 +59,7 @@ class SheetComposer(
             val rows = y1 - y0
             val cellFrame = Frame(
                 c.width, c.height, frame.dpiX, frame.dpiY,
-                SheetLayout.contentRotate(landscape)
+                (SheetLayout.contentRotate(landscape) + page.contentBias) % 360
             )
             val buf = buffer()
             page.source.renderTile(page.index, buf, cellFrame, 0, y0 - c.top, page.scale)

@@ -91,6 +91,35 @@ class Frame(
     }
 }
 
+/**
+ * 两层方向模型：首页设置只决定纸张；条目设置只决定纸内内容。
+ *
+ * [sheetLandscape] 对整份作业只解析一次（AUTO 使用第一页原始长宽比），
+ * [contentBias] 再把条目要求的横/竖转换成 0° 或 90° 的内容偏转。
+ * 用户手动旋转保存在 PageSource 中，最后叠加，绝不参与纸张方向判断。
+ */
+object PageOrientation {
+    fun sheetLandscape(orientation: Orientation, firstPageAspect: Float): Boolean = when (orientation) {
+        Orientation.LANDSCAPE -> true
+        Orientation.PORTRAIT -> false
+        Orientation.AUTO -> firstPageAspect > 1.02f
+    }
+
+    fun contentBias(orientation: Orientation?, rawAspect: Float): Int = when (orientation) {
+        Orientation.PORTRAIT -> if (rawAspect > 1.02f) 90 else 0
+        Orientation.LANDSCAPE -> if (rawAspect < 1f / 1.02f) 90 else 0
+        else -> 0
+    }
+
+    fun itemFrame(sheet: Frame, orientation: Orientation?, rawAspect: Float): Frame = Frame(
+        sheet.rasterW,
+        sheet.rasterH,
+        sheet.dpiX,
+        sheet.dpiY,
+        (sheet.contentRotateDeg + contentBias(orientation, rawAspect)) % 360
+    )
+}
+
 /** How a still image is placed on the sheet. */
 enum class FitMode(val label: String) {
     FIT("适应页面"),

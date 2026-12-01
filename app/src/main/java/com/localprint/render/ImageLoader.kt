@@ -32,7 +32,8 @@ object ImageLoader {
     /** 超过这个像素数就跳过整图锐化，宁可少一点锐度也不能崩。 */
     private const val MAX_SHARPEN_PIXELS = 9_000_000L
 
-    fun load(context: Context, uri: Uri, sharpen: Int): Bitmap {
+    fun load(context: Context, uri: Uri, sharpen: Int, targetLong: Int = TARGET_LONG): Bitmap {
+        val longLimit = targetLong.coerceIn(256, TARGET_LONG)
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         context.contentResolver.openInputStream(uri)?.use {
             BitmapFactory.decodeStream(it, null, bounds)
@@ -44,7 +45,7 @@ object ImageLoader {
         var sample = 1
         // 直接采样到目标尺寸：手机照片动辄上亿像素，先解码到 2× 再缩放会多占 4 倍内存，
         // 很容易 OOM（预览“无法预览该文件”、打印直接失败都源于此）。
-        while (max(bounds.outWidth, bounds.outHeight) / sample > TARGET_LONG) sample *= 2
+        while (max(bounds.outWidth, bounds.outHeight) / sample > longLimit) sample *= 2
 
         val opts = BitmapFactory.Options().apply {
             inSampleSize = sample
@@ -57,8 +58,8 @@ object ImageLoader {
         bmp = applyExif(context, bmp, uri)
 
         val longSide = max(bmp.width, bmp.height)
-        if (longSide > TARGET_LONG) {
-            val s = TARGET_LONG.toFloat() / longSide
+        if (longSide > longLimit) {
+            val s = longLimit.toFloat() / longSide
             val scaled = Bitmap.createScaledBitmap(
                 bmp,
                 max(1, (bmp.width * s).toInt()),

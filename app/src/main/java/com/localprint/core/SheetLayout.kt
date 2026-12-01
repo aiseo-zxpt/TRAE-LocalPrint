@@ -25,6 +25,22 @@ object SheetLayout {
         return (pageCount + per - 1) / per
     }
 
+    /** 多份各自独立拼版，绝不跨份合纸。 */
+    fun sheetCountForCopies(pagesPerCopy: Int, n: Int, copies: Int): Int =
+        sheetCount(pagesPerCopy, n) * copies.coerceAtLeast(0)
+
+    /** 全局张号换算回“份→文件→页”展开序列的文档页起点。 */
+    fun docStartForSheet(sheet: Int, n: Int, copies: Int, pagesPerCopy: Int): Int {
+        var remaining = sheet.coerceAtLeast(0)
+        val perCopy = pagesPerCopy.coerceAtLeast(0)
+        val copyCount = copies.coerceAtLeast(0)
+        val sheetsPerCopy = sheetCount(perCopy, n)
+        if (sheetsPerCopy == 0) return 0
+        val copy = (remaining / sheetsPerCopy).coerceAtMost(copyCount)
+        remaining -= copy * sheetsPerCopy
+        return (copy * perCopy + remaining * normalize(n)).coerceAtMost(copyCount * perCopy)
+    }
+
     /** 断连恢复/重打剩余页：第 sheet 张（0 基）对应的全局文档页起点。 */
     fun docStartForSheet(sheet: Int, n: Int): Int = sheet * normalize(n)
 
@@ -88,6 +104,25 @@ object SheetLayout {
             top = left,
             width = height,
             height = width
+        )
+    }
+
+    /** 整纸在屏幕上显示后的格子坐标；横向纸由纵向栅格逆时针旋回，输出尺寸为 rasterH×rasterW。 */
+    fun previewCell(
+        n: Int,
+        landscape: Boolean,
+        columnFirst: Boolean,
+        slot: Int,
+        rasterW: Int,
+        rasterH: Int
+    ): Cell {
+        val cell = slotCell(n, landscape, columnFirst, slot, rasterW, rasterH)
+        if (!landscape) return cell
+        return Cell(
+            left = cell.top,
+            top = rasterW - cell.left - cell.width,
+            width = cell.height,
+            height = cell.width
         )
     }
 }

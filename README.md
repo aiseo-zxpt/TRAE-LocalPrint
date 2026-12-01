@@ -2,7 +2,7 @@
 
 Android 手机通过 USB OTG 直连 HP LaserJet P1106 打印机的离线打印工具，无需电脑、无需网络。
 
-当前版本：**2.2.0（versionCode 220）**
+当前版本：**2.2.1（versionCode 221）**
 
 ## 功能
 
@@ -22,7 +22,7 @@ Android 手机通过 USB OTG 直连 HP LaserJet P1106 打印机的离线打印�
 
 ## 安装
 
-1. 下载安装包：[release/LocalPrint-2.2.0.apk](release/LocalPrint-2.2.0.apk)
+1. 下载安装包：[release/LocalPrint-2.2.1.apk](release/LocalPrint-2.2.1.apk)
 2. 在手机上允许"安装未知来源应用"后安装
 3. 使用支持 OTG 的 USB 线连接打印机，并授予 USB 访问权限
 

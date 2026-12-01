@@ -77,6 +77,22 @@ class SheetLayoutTest {
     }
 
     @Test
+    fun copiesNeverShareOneComposedSheet() {
+        // 单页 2 份、2 版：每份各自一张纸，而不是把第 1/2 份拼成同一张。
+        assertEquals(2, SheetLayout.sheetCountForCopies(1, 2, 2))
+        assertEquals(0, SheetLayout.docStartForSheet(0, 2, 2, 1))
+        assertEquals(1, SheetLayout.docStartForSheet(1, 2, 2, 1))
+        // 每份 3 页、2 版、3 份 => 每份 2 张，共 6 张。
+        assertEquals(6, SheetLayout.sheetCountForCopies(3, 2, 3))
+        assertEquals(0, SheetLayout.docStartForSheet(0, 2, 3, 3))
+        assertEquals(2, SheetLayout.docStartForSheet(1, 2, 3, 3))
+        assertEquals(3, SheetLayout.docStartForSheet(2, 2, 3, 3))
+        assertEquals(5, SheetLayout.docStartForSheet(3, 2, 3, 3))
+        assertEquals(6, SheetLayout.docStartForSheet(4, 2, 3, 3))
+        assertEquals(8, SheetLayout.docStartForSheet(5, 2, 3, 3))
+    }
+
+    @Test
     fun portraitTwoUpStacksTopAndBottom() {
         val w = 800
         val h = 1000
@@ -109,6 +125,27 @@ class SheetLayoutTest {
         val columnFirst = SheetLayout.slotCell(4, false, true, 1, w, h)
         assertEquals(SheetLayout.Cell(400, 0, 400, 500), rowFirst)
         assertEquals(SheetLayout.Cell(0, 500, 400, 500), columnFirst)
+    }
+
+    @Test
+    fun previewCellsFollowWholeSheetDisplayRotation() {
+        val w = 800
+        val h = 1000
+        val first = SheetLayout.previewCell(2, true, false, 0, w, h)
+        val second = SheetLayout.previewCell(2, true, false, 1, w, h)
+        assertEquals(SheetLayout.Cell(0, 0, 500, 800), first)
+        assertEquals(SheetLayout.Cell(500, 0, 500, 800), second)
+
+        for (landscape in listOf(false, true)) {
+            val displayW = if (landscape) h else w
+            val displayH = if (landscape) w else h
+            for (slot in 0 until 4) {
+                val cell = SheetLayout.previewCell(4, landscape, false, slot, w, h)
+                assertTrue(cell.left >= 0 && cell.top >= 0)
+                assertTrue(cell.left + cell.width <= displayW)
+                assertTrue(cell.top + cell.height <= displayH)
+            }
+        }
     }
 
     @Test
