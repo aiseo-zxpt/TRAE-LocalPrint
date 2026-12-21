@@ -1543,9 +1543,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * 按引擎的作业页序（份 → 文件 → 页）截取从 [resumeStart]（0 基，单位=张）起的剩余页，
-     * 重建“只含未确认页”的打印项，并返回重打份数。
-     * 单份拼版/普通多份可展开为 copies=1；多份拼版保留份边界，从当前份整份续打。
+     * 按引擎的作业页序（文件 → 页）截取从 [resumeStart]（0 基，单位=张）起的剩余页。
+     * 份数由打印机复份，剩余作业沿用原份数即可，不再按份复制打印项。
      * 拼版时一张 = N 个文档页，先把张号换算成文档页起点；起点是保守下限（可能重复），绝不跳页。
      */
     private fun buildRemainingJob(
@@ -1554,39 +1553,29 @@ class MainActivity : AppCompatActivity() {
         resumeStart: Int
     ): Pair<List<PrintItem>, Int> {
         val pagesPerCopy = job.sumOf { it.selectedPages().size }
-        // 多份 N-up 必须保留份边界：从当前份起整份续打，保留后续份数。
-        // 可能重复当前份已确认页，但绝不会把前一份余页与后一份错拼。
-        if (settings.layoutPages > 1 && settings.copies > 1) {
-            val sheetsPerCopy = com.localprint.core.SheetLayout.sheetCount(pagesPerCopy, settings.layoutPages)
-            val resumeCopy = if (sheetsPerCopy > 0) resumeStart / sheetsPerCopy else 0
-            val copiesLeft = (settings.copies - resumeCopy).coerceIn(1, settings.copies)
-            return job.toList() to copiesLeft
-        }
         val docStart = com.localprint.core.SheetLayout.docStartForSheet(
-            resumeStart, settings.layoutPages, settings.copies, pagesPerCopy
+            resumeStart, settings.layoutPages, 1, pagesPerCopy
         )
         val remaining = ArrayList<PrintItem>()
         var global = 0
-        for (copy in 1..settings.copies) {
-            for (item in job) {
-                val pages = item.selectedPages()
-                val keep = ArrayList<Int>(pages.size)
-                pages.forEachIndexed { pos, page ->
-                    if (global + pos >= docStart) keep += page
-                }
-                global += pages.size
-                if (keep.isEmpty()) continue
-                val clone = PrintItem(
-                    item.kind, item.uri, item.displayName, item.pageCount,
-                    item.pdfFile,
-                    keep.map { it + 1 }.toIntArray(),
-                    item.fit, item.rotate, item.sharpen, item.orientation
-                )
-                clone.pageScales.putAll(item.pageScales)
-                remaining += clone
+        for (item in job) {
+            val pages = item.selectedPages()
+            val keep = ArrayList<Int>(pages.size)
+            pages.forEachIndexed { pos, page ->
+                if (global + pos >= docStart) keep += page
             }
+            global += pages.size
+            if (keep.isEmpty()) continue
+            val clone = PrintItem(
+                item.kind, item.uri, item.displayName, item.pageCount,
+                item.pdfFile,
+                keep.map { it + 1 }.toIntArray(),
+                item.fit, item.rotate, item.sharpen, item.orientation
+            )
+            clone.pageScales.putAll(item.pageScales)
+            remaining += clone
         }
-        return remaining to 1
+        return remaining to settings.copies.coerceAtLeast(1)
     }
 
     /**

@@ -19,9 +19,13 @@ object Zjs {
      * [startPage] 为 0 时是普通新作业（`@PJL JOB`）；大于 0 时按 HP PJL
      * Job Recovery 标准输出 `@PJL JOB START=n`，表示续接被打断的作业，
      * 从第 n 页开始。断连恢复只重发剩余页，已出纸的页不再重复。
+     * [collate] 为 1 时在 START_DOC 里请求按套排序（仅多页多份时需要）；
+     * 份数本身由每页的 DMCOPIES 交给打印机复份，App 不重传栅格。
      */
     @JvmStatic
-    external fun nativeBeginJob(density: Int, econoMode: Int, startPage: Int): ByteArray
+    external fun nativeBeginJob(
+        density: Int, econoMode: Int, startPage: Int, collate: Int
+    ): ByteArray
 
     /** JBIG_BIH/BID + END_JBIG + END_PAGE for the accumulated raster. */
     @JvmStatic

@@ -157,8 +157,8 @@ class PrintEngine(
         )
     }
 
-    /** 一页在整份作业里的位置：哪个文件、第几页、第几份。 */
-    private data class PageRef(val item: PrintItem, val index: Int, val copy: Int)
+    /** 一页在整份作业里的位置：哪个文件、第几页。 */
+    private data class PageRef(val item: PrintItem, val index: Int)
 
     /** 本作业展开后的总页数（份 × 文件 × 页）；失败后用于计算剩余页。 */
     val totalPages: Int get() = jobTotal
@@ -169,15 +169,16 @@ class PrintEngine(
     fun run() {
         if (!usb.isOpen) throw PrintException("打印机未连接")
 
-        // 单份页序与首页、选项弹窗共用同一展开器；份数仍只在打印侧展开。
-        val oneCopy = JobPages.of(items) { it.selectedPages() }
-        val work = ArrayList<PageRef>()
-        for (copy in 1..settings.copies) {
-            for (ref in oneCopy) work += PageRef(ref.item, ref.pageIndex, copy)
-        }
-        // N-up 每份独立拼版：同一页的多份不能跨份合纸；恢复页号、进度都以“张”为单位。
-        val pagesPerCopy = oneCopy.size
-        jobTotal = SheetLayout.sheetCountForCopies(pagesPerCopy, nUp, settings.copies)
+        // 页序与首页、选项弹窗共用同一展开器。份数不再由 App 展开：
+        // 每页只编码、传输一次，由打印机按 DMCOPIES 自己复份，避免同一批栅格重传 N 次。
+        val work = JobPages.of(items) { it.selectedPages() }
+            .map { PageRef(it.item, it.pageIndex) }
+        // 每份的纸张数；份数由打印机展开，进度与恢复页号都以“张”为单位。
+        val pagesPerCopy = work.size
+        jobTotal = SheetLayout.sheetCount(pagesPerCopy, nUp)
+        val copies = settings.copies.coerceAtLeast(1)
+        // 多页（多张）作业在复份时请求按套排序；单张作业不存在排序问题。
+        val collate = copies > 1 && pagesPerCopy > nUp
         if (jobTotal <= 0) throw PrintException("没有可打印的页面")
         jobDone = 0
         jobEnds = 0
@@ -212,11 +213,17 @@ class PrintEngine(
         }
         Diag.log(
             "job",
-            "开始 ${items.size} 项 / $jobTotal 页 · ${settings.paper.label} ${settings.quality.label}" +
-                " · 浓度${settings.density} · 经济${settings.econoMode} · ${settings.copies}份"
+            "开始 ${items.size} 项 / $jobTotal 张 · ${settings.paper.label} ${settings.quality.label}" +
+                " · 浓度${settings.density} · 经济${settings.econoMode} · ${copies}份（打印机复份）" +
+                (if (collate) " 按套排序" else "")
         )
 
-        beginJobBytes = Zjs.nativeBeginJob(settings.density, if (settings.econoMode) 1 else 0, 0)
+        beginJobBytes = Zjs.nativeBeginJob(
+            settings.density,
+            if (settings.econoMode) 1 else 0,
+            0,
+            if (collate) 1 else 0
+        )
         val endJob = Zjs.nativeEndJob()
 
         // 断连重发会再次请求同一页，缓存上一页编码结果，避免重复渲染与编码。
@@ -282,7 +289,7 @@ class PrintEngine(
         onProgress(jobTotal, jobTotal, resultLabel())
     }
 
-    /** 页标签：文件名 + 第几页 + （多份时）第几份。 */
+    /** 页标签：文件名 + 第几页；份数由打印机复份，不在页标签里重复。 */
     private fun labelOf(ref: PageRef): String = buildString {
         append(ref.item.displayName)
         append("  第 ")
@@ -290,35 +297,25 @@ class PrintEngine(
         append('/')
         append(ref.item.pageCount)
         append(" 页")
-        if (settings.copies > 1) {
-            append("  (第 ")
-            append(ref.copy)
-            append(" 份)")
-        }
     }
 
-    /** 取全局第 sheet 张；每份单独拼版，最后一张不足 N 页也不能吃下一份。 */
+    /** 取第 [sheet] 张对应的文档页；份数由打印机展开，这里只做单份内的 N-up 切分。 */
     private fun pagesForSheet(work: List<PageRef>, sheet: Int): List<PageRef> {
-        val copies = settings.copies.coerceAtLeast(1)
-        val perCopy = work.size / copies
-        val sheetsPerCopy = SheetLayout.sheetCount(perCopy, nUp)
-        var remaining = sheet
-        for (copy in 0 until copies) {
-            if (remaining < sheetsPerCopy) {
-                val from = copy * perCopy + remaining * nUp
-                val to = min(from + nUp, (copy + 1) * perCopy)
-                return work.subList(from, to)
-            }
-            remaining -= sheetsPerCopy
-        }
-        throw PrintException("拼版页号超出范围：$sheet")
+        val from = sheet * nUp
+        if (from >= work.size) throw PrintException("拼版页号超出范围：$sheet")
+        return work.subList(from, min(from + nUp, work.size))
     }
 
-    /** 张标签：单张时沿用"文件名 第x页"，拼版时注明几页合成。 */
+    /** 张标签：单张时沿用"文件名 第x页"，拼版时注明几页合成；多份时统一标注份数。 */
     private fun sheetLabel(work: List<PageRef>, sheet: Int): String {
         val pages = pagesForSheet(work, sheet)
-        if (nUp == 1) return labelOf(pages[0])
-        return "拼版 第 ${sheet + 1}/$jobTotal 张 · ${pages.size} 页合成"
+        val base = if (nUp == 1) {
+            labelOf(pages[0])
+        } else {
+            "拼版 第 ${sheet + 1}/$jobTotal 张 · ${pages.size} 页合成"
+        }
+        val copies = settings.copies.coerceAtLeast(1)
+        return if (copies > 1) "$base  ×$copies 份" else base
     }
 
     /** 单张（N=1）：保持原有的内容方向自动旋转路径。 */
@@ -429,7 +426,7 @@ class PrintEngine(
                 settings.paper.code,
                 7,      // DMBIN_AUTO
                 1,      // DMMEDIA_STANDARD
-                1,      // copies are expanded by the engine, one page per pass
+                settings.copies.coerceAtLeast(1),  // 由打印机复份，不再重传栅格
                 if (settings.econoMode) 1 else 0
             )
         } finally {
@@ -630,7 +627,7 @@ class PrintEngine(
                 settings.paper.code,
                 7,      // DMBIN_AUTO
                 1,      // DMMEDIA_STANDARD
-                1,      // copies are expanded by the engine, one page per pass
+                settings.copies.coerceAtLeast(1),  // 由打印机复份，不再重传栅格
                 if (settings.econoMode) 1 else 0
             )
         } finally {

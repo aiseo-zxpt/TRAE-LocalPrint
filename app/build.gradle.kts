@@ -19,8 +19,8 @@ android {
         applicationId = "com.localprint"
         minSdk = 26
         targetSdk = 34
-        versionCode = 222
-        versionName = "2.2.2"
+        versionCode = 223
+        versionName = "2.2.3"
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }

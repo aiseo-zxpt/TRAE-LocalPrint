@@ -231,7 +231,8 @@ static int clamp255(int v) {
 
 JNIEXPORT jbyteArray JNICALL
 Java_com_localprint_core_Zjs_nativeBeginJob(JNIEnv *env, jclass cls,
-                                           jint density, jint econoMode, jint startPage) {
+                                           jint density, jint econoMode, jint startPage,
+                                           jint collate) {
     BUF b;
     char tmp[64];
     time_t now;
@@ -278,7 +279,7 @@ Java_com_localprint_core_Zjs_nativeBeginJob(JNIEnv *env, jclass cls,
     /* --- "JZJZ" + START_DOC ------------------------------------------ */
     buf_bytes(&b, "JZJZ", 4);
     chunk(&b, ZJT_START_DOC, 2 * 12, 2, 2 * 12);
-    item_u32(&b, ZJI_DMCOLLATE, 0);
+    item_u32(&b, ZJI_DMCOLLATE, collate ? 1 : 0);
     item_u32(&b, ZJI_DMDUPLEX, 1);      /* DMDUPLEX_OFF */
 
     ret = (*env)->NewByteArray(env, (jsize) b.len);
