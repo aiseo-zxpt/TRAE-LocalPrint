@@ -2,7 +2,7 @@
 
 Android 手机通过 USB OTG 直连 HP LaserJet P1106 打印机的离线打印工具，无需电脑、无需网络。
 
-当前版本：**2.2.1（versionCode 221）**
+当前版本：**2.2.3（versionCode 223）**
 
 ## 功能
 
@@ -10,6 +10,10 @@ Android 手机通过 USB OTG 直连 HP LaserJet P1106 打印机的离线打印�
 - **N-up 拼版**：2 / 4 / 6 / 8 / 9 页合成一张纸，整份作业按页序跨文件合成（图片与文档可混排）
 - 拼版顺序可选先横后竖 / 先竖后横，与纸张方向、单页内容旋转互不影响
 - 首页预览直接显示拼版整纸，按"张"翻页，所见即出纸
+- **多份打印由打印机复份**：整份栅格只传输一次，份数通过 `DMCOPIES` 交给打印机；多页多份时请求 `DMCOLLATE` 按套排序，不再把文件重复下发 N 次
+- **文档选项预览可滑动翻页**：左右滑动逐页 / 逐张切换，到文件边界继续进入上/下一个文件
+- **首页与预览双向联动**：点列表条目，预览亮色框出该文件的全部页；点预览中的页面，列表同步选中对应文件
+- **首页预览任意位置双击**进入对应文档选项，图片未铺满 A4 时点空白处同样有效
 - 图片文档增强：去灰底 + 锐化，改善暗光、光照不均的作业照片
 - 增强统一作用于打印、主预览与列表缩略图，各窗口效果一致
 - 横向内容自动旋转进纵向纸张，整页完整出纸
@@ -22,9 +26,11 @@ Android 手机通过 USB OTG 直连 HP LaserJet P1106 打印机的离线打印�
 
 ## 安装
 
-1. 下载安装包：[release/LocalPrint-2.2.1.apk](release/LocalPrint-2.2.1.apk)
+1. 下载安装包：[release/LocalPrint-2.2.3.apk](release/LocalPrint-2.2.3.apk)
 2. 在手机上允许"安装未知来源应用"后安装
 3. 使用支持 OTG 的 USB 线连接打印机，并授予 USB 访问权限
+
+备用下载站：<https://37kpz61eykhrpv7y31n.traesite.cn>
 
 最低系统版本：Android 8.0（API 26）
 
@@ -38,14 +44,17 @@ Android 手机通过 USB OTG 直连 HP LaserJet P1106 打印机的离线打印�
 
 - JDK 17
 - Android SDK 34 / Build Tools 34.0.0
-- Gradle 8.2
+- Gradle 8.2（仓库不带 wrapper，用本机 Gradle 8.2 直接构建）
 
-```bash
-./gradlew :app:assembleRelease
+```powershell
+$env:JAVA_HOME='<JDK 17 路径>'
+gradle :app:assembleRelease
 ```
 
 说明：
 - `app/src/main/jniLibs` 内为预编译的 `libzjs.so`（arm64-v8a、armeabi-v7a），JNI 源码位于 `app/src/main/jni`。
+- 修改 `app/src/main/jni` 下的 C 代码后，必须先重建动态库，否则 APK 仍会打包旧库：
+  `powershell -NoProfile -ExecutionPolicy Bypass -File .\build-native.ps1`
 - 仓库不包含签名密钥（`*.jks`、`keystore.properties`）与本机路径 `local.properties`，构建 Release 前需自行配置签名。
 
 ## 授权
