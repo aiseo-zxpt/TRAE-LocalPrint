@@ -614,9 +614,12 @@ class PrintEngine(
                     t.getPixels(b, x, frame.rasterW, 0, 0, cols, rows)
                     x += cols
                 }
-                // 文档（PDF/Word）没有在解码阶段锐化，这里对整条栅格带做一次；
-                // 图片已在 ImageLoader 中锐化过，sharpen 传 0 避免重复。
-                if (sharpen > 0) Zjs.nativeSharpen(b, frame.rasterW, rows, sharpen)
+                // 文档（PDF/Word）没有在解码阶段增强，这里对整条栅格带做色阶去灰底+锐化；
+                // 图片已在 ImageLoader 中处理过，sharpen 传 0 避免重复。
+                if (sharpen > 0) {
+                    ImageLoader.applyDocumentLevels(b, frame.rasterW * rows, sharpen)
+                    Zjs.nativeSharpen(b, frame.rasterW, rows, sharpen)
+                }
                 Zjs.nativePageBlit(h, b, bandTop, rows, 0, 128)
                 bandTop += rows
             }

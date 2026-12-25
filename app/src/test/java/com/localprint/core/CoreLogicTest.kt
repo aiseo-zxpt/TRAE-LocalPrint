@@ -174,6 +174,27 @@ class CoreLogicTest {
     }
 
     @Test
+    fun pageRangeSupportsSpacesAndLooseDashes() {
+        // 空格分隔多个页码；连字符两侧允许空格
+        assertArrayEquals(intArrayOf(1, 3, 5), PageRange.parse("1 3 5", 10))
+        assertArrayEquals(intArrayOf(1, 2, 3, 7), PageRange.parse("1-3 7", 10))
+        assertArrayEquals(intArrayOf(1, 2, 3), PageRange.parse("1 - 3", 10))
+        assertArrayEquals(intArrayOf(1, 3, 4, 5), PageRange.parse("1，3-5", 10))
+    }
+
+    @Test
+    fun pageRangeStrictRejectsBadInput() {
+        assertArrayEquals(intArrayOf(1, 3, 5), PageRange.parse("1,3,5", 10, strict = true))
+        assertNull(PageRange.parse("abc", 10, strict = true))
+        assertNull(PageRange.parse("1,abc", 10, strict = true))
+        assertNull(PageRange.parse("99", 10, strict = true))
+        assertNull(PageRange.parse("1,99", 10, strict = true))
+        assertNull(PageRange.parse("", 10, strict = true))
+        assertNull(PageRange.parse("-", 10, strict = true))
+        assertArrayEquals(intArrayOf(8, 9, 10), PageRange.parse("8-", 10, strict = true))
+    }
+
+    @Test
     fun pageRangeDescription() {
         assertEquals("全部 5 页", PageRange.describe(null, 5))
         assertEquals("第 2 页（共 5 页）", PageRange.describe(intArrayOf(2), 5))

@@ -130,22 +130,39 @@ enum class FitMode(val label: String) {
 /** Parses strings such as "1-3, 5, 8-" into 1-based page numbers. */
 object PageRange {
 
-    fun parse(text: String, pageCount: Int): IntArray? {
+    /**
+     * 支持 "1-3, 5, 8-"、"1 3 5-8"、"1 - 3" 等写法。
+     * [strict] 为 true 时任何一个片段非法（非数字、页码越界）都返回 null，
+     * 供"指定页面"输入校验；默认保持旧的宽松行为，非法片段直接忽略。
+     */
+    fun parse(text: String, pageCount: Int, strict: Boolean = false): IntArray? {
         val t = text.trim()
         if (t.isEmpty() || t == "*") return null
+        // 先去掉连字符两侧的空白，再按逗号/分号/空白拆分
+        val normalized = t.replace(Regex("\\s*([-~－])\\s*"), "$1")
         val out = sortedSetOf<Int>()
-        for (part in t.split(',', '，', ';', '；')) {
+        for (part in normalized.split(Regex("[,，;；\\s]+"))) {
             val p = part.trim()
             if (p.isEmpty()) continue
             val dash = p.indexOfFirst { it == '-' || it == '~' || it == '－' }
             if (dash < 0) {
-                val n = p.toIntOrNull() ?: continue
-                if (n in 1..pageCount) out.add(n)
+                val n = p.toIntOrNull()
+                if (n == null) {
+                    if (strict) return null else continue
+                }
+                if (n in 1..pageCount) out.add(n) else if (strict) return null
             } else {
-                val a = p.substring(0, dash).trim().toIntOrNull() ?: 1
-                val b = p.substring(dash + 1).trim().toIntOrNull() ?: pageCount
-                val lo = min(a, b).coerceAtLeast(1)
-                val hi = max(a, b).coerceAtMost(pageCount)
+                val aText = p.substring(0, dash).trim()
+                val bText = p.substring(dash + 1).trim()
+                val a = aText.toIntOrNull()
+                val b = bText.toIntOrNull()
+                if (strict) {
+                    if (aText.isEmpty() && bText.isEmpty()) return null
+                    if ((aText.isNotEmpty() && a == null) || (bText.isNotEmpty() && b == null)) return null
+                    if ((a != null && a !in 1..pageCount) || (b != null && b !in 1..pageCount)) return null
+                }
+                val lo = min(a ?: 1, b ?: pageCount).coerceAtLeast(1)
+                val hi = max(a ?: 1, b ?: pageCount).coerceAtMost(pageCount)
                 for (n in lo..hi) out.add(n)
             }
         }

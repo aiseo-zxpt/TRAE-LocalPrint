@@ -724,9 +724,9 @@ class PreviewPanel(
             // 图片已在 openFor 解码阶段完成去灰底+锐化（先增强后缩放），这里绝不再处理，
             // 否则等于在缩放后的小图上重复增强，与打印链路顺序相反。
             target.kind == ItemKind.IMAGE -> Unit
-            // 文档（PDF/Word）：与打印 encodePage 的 per-band nativeSharpen 对齐，
-            // 只锐化、不去灰底，避免把文档里的灰阶一并拉白。
-            sharpen > 0 -> com.localprint.render.ImageLoader.applySharpenOnly(bmp, sharpen)
+            // 文档（PDF/Word）：与打印 encodePage 对齐，色阶去灰底 + 锐化，
+            // 不做图片的局部纸底估计，避免文档里的灰阶被整体拉白。
+            sharpen > 0 -> com.localprint.render.ImageLoader.applyDocumentSharpen(bmp, sharpen)
         }
 
         val output = if (landscape) {

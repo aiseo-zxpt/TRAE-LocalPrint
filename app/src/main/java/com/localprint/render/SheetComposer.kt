@@ -91,6 +91,8 @@ class SheetComposer(
             scratchPixels = px
         }
         buf.getPixels(px, 0, width, 0, 0, width, rows)
+        // 拼版里的文档格与单页 encodePage 保持同一套增强：色阶去灰底 + 锐化。
+        ImageLoader.applyDocumentLevels(px, width * rows, level)
         Zjs.nativeSharpen(px, width, rows, level)
         buf.setPixels(px, 0, width, 0, 0, width, rows)
     }

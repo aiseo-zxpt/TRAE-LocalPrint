@@ -11,6 +11,7 @@ import com.localprint.print.PrintException
 import com.localprint.util.Diag
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
  * 按手机内存友好的尺寸加载用户选择的图片，处理 EXIF 方向，
@@ -114,24 +115,51 @@ object ImageLoader {
     }
 
     /**
-     * 仅锐化（不去灰底），与 PDF/Word 打印链路的 per-band `Zjs.nativeSharpen` 对齐：
-     * 文档没有"解码阶段"，预览渲染后只做锐化，绝不能套图片的去灰底，否则灰阶会失真。
+     * 文档（PDF/Word）增强：先做黑/白场拉伸去灰底，再做原生锐化。
+     *
+     * 只锐化对文字型 PDF 几乎看不出效果——纯黑/纯白像素的拉普拉斯增量会被截断，
+     * 扫描件、拍照转文档的灰底必须先拉开色阶。预览与打印共用同一组 LUT，
+     * 不使用图片的局部纸底估计，避免文档里的灰阶被整体拉白。
      */
-    fun applySharpenOnly(bmp: Bitmap, level: Int) {
+    fun applyDocumentSharpen(bmp: Bitmap, level: Int) {
         if (level <= 0) return
         val l = level.coerceIn(1, 100)
         runCatching {
             val w = bmp.width
             val h = bmp.height
             if (w.toLong() * h > MAX_SHARPEN_PIXELS) {
-                Diag.log("render", "预览 ${w}×$h 过大，跳过锐化")
+                Diag.log("render", "预览 ${w}×$h 过大，跳过文档增强")
                 return@runCatching
             }
             val px = IntArray(w * h)
             bmp.getPixels(px, 0, w, 0, 0, w, h)
+            applyDocumentLevels(px, px.size, l)
             Zjs.nativeSharpen(px, w, h, l)
             bmp.setPixels(px, 0, w, 0, 0, w, h)
-        }.onFailure { Diag.log("render", "预览锐化失败，按原图显示：${it.message}") }
+        }.onFailure { Diag.log("render", "文档增强失败，按原图显示：${it.message}") }
+    }
+
+    /** 文档色阶 LUT：强度越高白场越低（灰底拉白）、黑场压得越黑。 */
+    private fun documentLut(level: Int): IntArray {
+        val l = level.coerceIn(1, 100)
+        val black = l * 0.15f
+        val white = 255f - l * 0.60f
+        val range = (white - black).coerceAtLeast(1f)
+        return IntArray(256) { i -> (((i - black) * 255f / range).roundToInt()).coerceIn(0, 255) }
+    }
+
+    /** 逐像素应用文档色阶；供打印的分条栅格与拼版格子复用，逐像素处理不会产生条带接缝。 */
+    fun applyDocumentLevels(px: IntArray, count: Int, level: Int) {
+        if (level <= 0) return
+        val lut = documentLut(level)
+        val n = min(count, px.size)
+        for (i in 0 until n) {
+            val c = px[i]
+            val r = lut[(c ushr 16) and 0xff]
+            val g = lut[(c ushr 8) and 0xff]
+            val b = lut[c and 0xff]
+            px[i] = (0xff000000.toInt() or (r shl 16) or (g shl 8) or b)
+        }
     }
 
     /** Decodes a smaller bitmap purely for previewing. */

@@ -466,8 +466,8 @@ class ImageOptionsPreview(
             }
         } else {
             src.renderTile(pageIndex, bmp, frame, left, top, scale)
-            // 文档：与打印 encodePage 对齐，只做 native 锐化，不去灰底。
-            if (sharpenValue > 0) ImageLoader.applySharpenOnly(bmp, sharpenValue)
+            // 文档：与打印 encodePage 对齐，色阶去灰底 + native 锐化。
+            if (sharpenValue > 0) ImageLoader.applyDocumentSharpen(bmp, sharpenValue)
         }
 
         val output = if (landscape) {

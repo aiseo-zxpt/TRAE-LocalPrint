@@ -136,12 +136,21 @@ class MainActivity : AppCompatActivity() {
     ) { uris -> uris.forEach { addItem(it, ItemKind.IMAGE) } }
 
     private fun launchImagePicker() {
-        if (ActivityResultContracts.PickVisualMedia.isPhotoPickerAvailable()) {
-            pickPhotos.launch(
-                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-            )
+        // 部分机型（老系统或精简 ROM）没有系统照片选择器：必须回退到 SAF，
+        // 不能再次调用自己，否则会无限递归直接 StackOverflow 闪退。
+        val available = runCatching {
+            ActivityResultContracts.PickVisualMedia.isPhotoPickerAvailable()
+        }.getOrDefault(false)
+        if (available) {
+            runCatching {
+                pickPhotos.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                )
+            }.onFailure {
+                pickImages.launch(arrayOf("image/*"))
+            }
         } else {
-            launchImagePicker()
+            pickImages.launch(arrayOf("image/*"))
         }
     }
 
@@ -325,6 +334,7 @@ class MainActivity : AppCompatActivity() {
         settingsView.findViewById<View>(R.id.btnCopiesMinus).setOnClickListener {
             setCopies(copies - 1)
         }
+        tvCopies.setOnClickListener { showCopiesDialog() }
         findViewById<View>(R.id.btnTopMore).setOnClickListener { showTopMenu(it) }
     }
 
@@ -423,6 +433,38 @@ class MainActivity : AppCompatActivity() {
         tvCopies.text = copies.toString()
         prefs.edit().putInt("copies", copies).apply()
         updateSummary()
+    }
+
+    /** 点击份数数字直接输入，和 +/- 按钮写入同一个 copies。 */
+    private fun showCopiesDialog() {
+        val input = EditText(this).apply {
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            setText(copies.toString())
+            setSelection(text.length)
+            hint = "1-99"
+            val pad = (20 * resources.displayMetrics.density).toInt()
+            setPadding(pad, pad / 2, pad, 0)
+        }
+        val dlg = AlertDialog.Builder(this)
+            .setTitle("打印份数")
+            .setView(input)
+            .setPositiveButton("确定", null)
+            .setNegativeButton("取消", null)
+            .create()
+        dlg.setOnShowListener {
+            dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val v = input.text.toString().trim().toIntOrNull()
+                if (v == null || v !in 1..99) {
+                    toast("请输入 1 到 99 之间的份数")
+                    return@setOnClickListener
+                }
+                setCopies(v)
+                dlg.dismiss()
+            }
+        }
+        dlg.show()
+        input.requestFocus()
+        dlg.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE)
     }
 
     /** 布局示意图也跟随整批纸向；AUTO 用首页原始缩略图的方向，不看条目旋转。 */
@@ -809,7 +851,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun sharpenThumb(bmp: Bitmap, sharpen: Int): Bitmap {
-        if (sharpen > 0) ImageLoader.applySharpenOnly(bmp, sharpen)
+        if (sharpen > 0) ImageLoader.applyDocumentSharpen(bmp, sharpen)
         return bmp
     }
 
@@ -979,9 +1021,11 @@ class MainActivity : AppCompatActivity() {
         var orientation: Orientation,
         val pageScales: MutableMap<Int, Float>,
         var selection: IntArray?,
-        var custom: Boolean,
+        /** 打印范围三选一：R.id.rbAll / R.id.rbRange / R.id.rbPages，默认全部。 */
+        var rangeMode: Int,
         var from: String,
-        var to: String
+        var to: String,
+        var pages: String
     ) {
         fun toPreviewOptions(): ItemPreviewOptions = ItemPreviewOptions(
             fit = fit,
@@ -1015,10 +1059,11 @@ class MainActivity : AppCompatActivity() {
         val tvRotate = view.findViewById<TextView>(R.id.tvRotate)
         val btnRotate = view.findViewById<View>(R.id.btnRotate)
         val sbOptZoom = view.findViewById<SeekBar>(R.id.sbOptZoom)
-        val rbCustom = view.findViewById<android.widget.RadioButton>(R.id.rbCustom)
         val rgMode = view.findViewById<android.widget.RadioGroup>(R.id.rgMode)
         val etFrom = view.findViewById<EditText>(R.id.etFrom)
         val etTo = view.findViewById<EditText>(R.id.etTo)
+        val etPages = view.findViewById<EditText>(R.id.etPages)
+        val rowRange = view.findViewById<View>(R.id.rowRange)
         val pageRangeSection = view.findViewById<View>(R.id.pageRangeSection)
         val tvRangeInfo = view.findViewById<TextView>(R.id.tvRangeInfo)
 
@@ -1028,6 +1073,15 @@ class MainActivity : AppCompatActivity() {
         )
         fun draftFor(target: PrintItem): ItemOptionsDraft = drafts.getOrPut(target) {
             val selection = target.selection?.copyOf()
+            val sorted = selection?.distinct()?.sorted()
+            // 连续段回到"范围"，非连续（如 1,3,5）回到"指定页面"，空选择回到"全部"。
+            val contiguous = sorted != null && sorted.isNotEmpty() &&
+                sorted.last() - sorted.first() + 1 == sorted.size
+            val mode = when {
+                sorted == null || sorted.isEmpty() -> R.id.rbAll
+                contiguous -> R.id.rbRange
+                else -> R.id.rbPages
+            }
             ItemOptionsDraft(
                 fit = target.fit,
                 rotate = target.rotate,
@@ -1035,9 +1089,10 @@ class MainActivity : AppCompatActivity() {
                 orientation = target.orientation ?: Orientation.AUTO,
                 pageScales = target.pageScales.toMutableMap(),
                 selection = selection,
-                custom = selection != null && selection.isNotEmpty(),
-                from = selection?.minOrNull()?.toString().orEmpty(),
-                to = selection?.maxOrNull()?.toString().orEmpty()
+                rangeMode = mode,
+                from = sorted?.firstOrNull()?.toString().orEmpty(),
+                to = sorted?.lastOrNull()?.toString().orEmpty(),
+                pages = if (mode == R.id.rbPages) sorted!!.joinToString(",") else ""
             )
         }
 
@@ -1045,7 +1100,15 @@ class MainActivity : AppCompatActivity() {
         fun selectedPagesFor(target: PrintItem): List<Int> {
             val draft = drafts[target] ?: return target.selectedPages()
             if (target.pageCount <= 1) return if (target.pageCount == 1) listOf(0) else emptyList()
-            if (!draft.custom) return (0 until target.pageCount).toList()
+            when (draft.rangeMode) {
+                R.id.rbAll -> return (0 until target.pageCount).toList()
+                R.id.rbPages -> {
+                    val parsed = PageRange.parse(draft.pages, target.pageCount, strict = true)
+                        ?: return draft.selection?.map { it - 1 } ?: target.selectedPages()
+                    draft.selection = parsed
+                    return parsed.map { it - 1 }
+                }
+            }
             val fromText = draft.from.trim()
             val toText = draft.to.trim()
             val from = fromText.toIntOrNull()
@@ -1091,9 +1154,10 @@ class MainActivity : AppCompatActivity() {
             val target = activeItem ?: return
             val draft = drafts.getValue(target)
             preview?.let { draft.pageScales[activePage] = it.currentZoom }
-            draft.custom = rbCustom.isChecked
+            draft.rangeMode = rgMode.checkedRadioButtonId
             draft.from = etFrom.text.toString()
             draft.to = etTo.text.toString()
+            draft.pages = etPages.text.toString()
         }
 
         fun syncControls(target: PrintItem, draft: ItemOptionsDraft) {
@@ -1119,11 +1183,12 @@ class MainActivity : AppCompatActivity() {
             val multiPage = target.pageCount > 1
             pageRangeSection.visibility = if (multiPage) View.VISIBLE else View.GONE
             tvRangeInfo.text = "共 ${target.pageCount} 页，默认打印全部"
-            rgMode.check(if (draft.custom) R.id.rbCustom else R.id.rbAll)
+            rgMode.check(draft.rangeMode)
             etFrom.setText(draft.from)
             etTo.setText(draft.to)
-            etFrom.isEnabled = draft.custom
-            etTo.isEnabled = draft.custom
+            etPages.setText(draft.pages)
+            rowRange.visibility = if (draft.rangeMode == R.id.rbRange) View.VISIBLE else View.GONE
+            etPages.visibility = if (draft.rangeMode == R.id.rbPages) View.VISIBLE else View.GONE
             syncingControls = false
         }
 
@@ -1299,15 +1364,10 @@ class MainActivity : AppCompatActivity() {
             preview?.setRotate(draft.rotate)
         }
         rgMode.setOnCheckedChangeListener { _, _ ->
-            if (!syncingControls) {
-                activeItem?.let { target ->
-                    captureControls()
-                    drafts.getValue(target).custom = rbCustom.isChecked
-                    activate(target, activePage)
-                }
-            }
-            etFrom.isEnabled = rbCustom.isChecked
-            etTo.isEnabled = rbCustom.isChecked
+            if (syncingControls) return@setOnCheckedChangeListener
+            val target = activeItem ?: return@setOnCheckedChangeListener
+            captureControls()
+            activate(target, activePage)
         }
         val rangeWatcher = object : android.text.TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
@@ -1316,9 +1376,10 @@ class MainActivity : AppCompatActivity() {
                 if (syncingControls) return
                 val target = activeItem ?: return
                 val draft = drafts.getValue(target)
-                draft.custom = rbCustom.isChecked
+                draft.rangeMode = rgMode.checkedRadioButtonId
                 draft.from = etFrom.text.toString()
                 draft.to = etTo.text.toString()
+                draft.pages = etPages.text.toString()
                 refreshPreviewSnapshot()
                 val selectedPages = previewSnapshot.get().pages
                     .filter { it.item === target }
@@ -1332,6 +1393,7 @@ class MainActivity : AppCompatActivity() {
         }
         etFrom.addTextChangedListener(rangeWatcher)
         etTo.addTextChangedListener(rangeWatcher)
+        etPages.addTextChangedListener(rangeWatcher)
 
         dlg.setOnDismissListener {
             previewGeneration++
@@ -1355,9 +1417,10 @@ class MainActivity : AppCompatActivity() {
                 draft.orientation = Orientation.AUTO
                 draft.pageScales.clear()
                 draft.selection = null
-                draft.custom = false
+                draft.rangeMode = R.id.rbAll
                 draft.from = ""
                 draft.to = ""
+                draft.pages = ""
                 refreshPreviewSnapshot()
                 syncControls(target, draft)
                 preview?.reset()
@@ -1367,7 +1430,7 @@ class MainActivity : AppCompatActivity() {
                 val selections = HashMap<PrintItem, IntArray?>()
                 for ((target, draft) in drafts) {
                     var newSelection: IntArray? = null
-                    if (target.pageCount > 1 && draft.custom) {
+                    if (target.pageCount > 1 && draft.rangeMode == R.id.rbRange) {
                         val fromText = draft.from.trim()
                         val toText = draft.to.trim()
                         val from = fromText.toIntOrNull()
@@ -1387,6 +1450,14 @@ class MainActivity : AppCompatActivity() {
                         val a = (from ?: 1).coerceIn(1, target.pageCount)
                         val b = (to ?: target.pageCount).coerceIn(1, target.pageCount)
                         newSelection = (minOf(a, b)..maxOf(a, b)).toList().toIntArray()
+                    } else if (target.pageCount > 1 && draft.rangeMode == R.id.rbPages) {
+                        val parsed = PageRange.parse(draft.pages, target.pageCount, strict = true)
+                        if (parsed == null) {
+                            if (activeItem !== target) activate(target, null)
+                            toast("指定页面格式不正确，例如 1,3,5-8 或 1 3 5-8")
+                            return@setOnClickListener
+                        }
+                        newSelection = parsed
                     }
                     selections[target] = newSelection
                 }

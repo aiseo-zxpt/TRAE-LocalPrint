@@ -25,30 +25,38 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:checked="true"
-            android:text="全部页面"
+            android:text="全部"
             android:textSize="14sp" />
 
         <RadioButton
-            android:id="@+id/rbCustom"
+            android:id="@+id/rbRange"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="指定范围"
+            android:text="范围"
+            android:textSize="14sp" />
+
+        <RadioButton
+            android:id="@+id/rbPages"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="指定页面"
             android:textSize="14sp" />
     </RadioGroup>
 
     <LinearLayout
+        android:id="@+id/rowRange"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="6dp"
         android:gravity="center_vertical"
-        android:orientation="horizontal">
+        android:orientation="horizontal"
+        android:visibility="gone">
 
         <EditText
             android:id="@+id/etFrom"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
-            android:enabled="false"
             android:hint="起始页"
             android:importantForAutofill="no"
             android:inputType="number"
@@ -69,7 +77,6 @@
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
-            android:enabled="false"
             android:hint="结束页"
             android:importantForAutofill="no"
             android:inputType="number"
@@ -77,11 +84,23 @@
             android:textSize="14sp" />
     </LinearLayout>
 
+    <EditText
+        android:id="@+id/etPages"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="6dp"
+        android:hint="如 1,3,5-8 或 1 3 5-8"
+        android:importantForAutofill="no"
+        android:inputType="text"
+        android:maxLines="2"
+        android:textSize="14sp"
+        android:visibility="gone" />
+
     <TextView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="8dp"
-        android:text="选择「指定范围」时请填写 1 到总页数之间的数字。"
+        android:text="「范围」填起止页；「指定页面」可输入多个页码，用逗号或空格隔开，也支持 5-8 这样的连续段。"
         android:textColor="@color/text_secondary"
         android:textSize="12sp" />
 </LinearLayout>

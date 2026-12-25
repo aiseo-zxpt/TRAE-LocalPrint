@@ -255,7 +255,7 @@
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
-            android:text="份数" />
+            android:text="份数（点数字输入）" />
 
         <Button
             android:id="@+id/btnCopiesMinus"
@@ -271,10 +271,11 @@
         <TextView
             android:id="@+id/tvCopies"
             android:layout_width="48dp"
-            android:layout_height="wrap_content"
+            android:layout_height="38dp"
+            android:background="?android:attr/selectableItemBackgroundBorderless"
             android:gravity="center"
             android:text="1"
-            android:textColor="@color/text_primary"
+            android:textColor="@color/brand"
             android:textSize="16sp"
             android:textStyle="bold" />
 
